@@ -21,7 +21,7 @@ jobs:
         run: |
           OS_LIST="[\"windows-2022\", \"windows-2025\""
           if [[ "${{ github.event.inputs.usd_version }}" -gt 2400 ]]; then
-            OS_LIST="$OS_LIST,\"macOS-14\", \"macOS-15\", \"macos-26\""
+            OS_LIST="$OS_LIST,\"macOS-15\", \"macos-26\""
           fi
           OS_LIST="$OS_LIST,\"ubuntu-22.04\"]"
           echo "matrix=$OS_LIST" >> $GITHUB_OUTPUT
@@ -100,12 +100,6 @@ jobs:
           brew uninstall --ignore-dependencies openexr imath
           brew cleanup
           brew install glew
-
-      - name: Install Additional Dependencies (macOS-14)
-        if: env.exists == 'false' && matrix.os == 'macOS-14'
-        run: |
-          brew uninstall --ignore-dependencies giflib
-          brew cleanup
 
       - name: Install Additional Dependencies (Ubuntu)
         if: env.exists == 'false' && runner.os == 'Linux'

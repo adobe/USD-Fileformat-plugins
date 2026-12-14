@@ -13,7 +13,7 @@ appropriate textures.
 
 ## Requirements
 - USD v23.08 or further (Note: an issue was found with v24.03)
-- Substance engine v9.4.1 or further
+- Substance engine v9.6.1 or further
 
 # Supported Features
 - Presets

@@ -9,7 +9,7 @@ add_executable(${TARGET_NAME}
     testProcess.cpp
 )
 
-# testProcess.cpp supplies main() on Windows (to intercept the --report-handle self-re-exec
+# testProcess.cpp supplies main() on Windows (to intercept the --signal-event self-re-exec
 # child mode before GoogleTest runs), so link gtest (not gtest_main) there. On all other
 # platforms, gtest_main supplies main().
 if(WIN32)

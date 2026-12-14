@@ -40,20 +40,18 @@ using namespace adobe::usd::ipc;
 #if IPC_IS_WINDOWS
 static std::string gTestExePath; // set at top of the Windows main(): gTestExePath = argv[0];
 
-// Child mode: argv = --report-handle <handleValue> <outFile>. Writes "USABLE" if the handle value
-// is a valid handle in this process, else "ISOLATED".
+// Attempt to signal the event; the parent checks the original object's state.
 static int
-reportHandleChildMode(int argc, char** argv)
+signalEventChildMode(int argc, char** argv)
 {
     if (argc < 4) {
-        TF_WARN("IPC test: --report-handle requires <handleValue> <outFile>");
+        TF_WARN("IPC test: --signal-event requires <handleValue> <outFile>");
         return 1;
     }
     unsigned long long raw = std::stoull(argv[2]);
     HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw));
-    DWORD flags = 0;
-    bool usable = GetHandleInformation(h, &flags) != 0;
-    std::ofstream(argv[3], std::ios::binary) << (usable ? "USABLE" : "ISOLATED");
+    bool signaled = SetEvent(h) != 0;
+    std::ofstream(argv[3], std::ios::binary) << (signaled ? "SIGNALED" : "ISOLATED");
     return 0;
 }
 
@@ -84,8 +82,8 @@ main(int argc, char** argv)
 {
     gTestExePath =
       argv[0]; // captured for the handle-isolation and env-scrub tests to relaunch this
-    if (argc == 4 && std::string(argv[1]) == "--report-handle") {
-        return reportHandleChildMode(argc, argv);
+    if (argc == 4 && std::string(argv[1]) == "--signal-event") {
+        return signalEventChildMode(argc, argv);
     }
     if (argc == 3 && std::string(argv[1]) == "--dump-env") {
         return dumpEnvChildMode(argc, argv);
@@ -417,7 +415,7 @@ TEST(ProcessTests, HandleIsolationBlocksSentinelHandle)
     const std::string handleValue = std::to_string(reinterpret_cast<uintptr_t>(sentinel));
 
     LaunchOptions opts;
-    opts.commandAndArgs = { gTestExePath, "--report-handle", handleValue, outFile.Path() };
+    opts.commandAndArgs = { gTestExePath, "--signal-event", handleValue, outFile.Path() };
     opts.inheritHandles = { kept }; // sentinel is deliberately NOT listed
     if (const char* sr = std::getenv("SystemRoot"))
         opts.environment["SystemRoot"] = sr;
@@ -428,9 +426,13 @@ TEST(ProcessTests, HandleIsolationBlocksSentinelHandle)
     ASSERT_TRUE(proc->Launch(opts));
     int exitCode = -1;
     ASSERT_TRUE(proc->WaitFor(10000, exitCode));
+    EXPECT_EQ(exitCode, 0);
 
     std::string result = readFile(outFile.Path());
-    EXPECT_EQ(result, "ISOLATED") << "sentinel handle was inheritable by the child";
+    EXPECT_TRUE(result == "SIGNALED" || result == "ISOLATED") << "child did not report: " << result;
+    // The child may reuse the handle value for a different object.
+    EXPECT_EQ(WaitForSingleObject(sentinel, 0), WAIT_TIMEOUT)
+      << "sentinel event was signaled by the restricted child";
     CloseHandle(sentinel);
     CloseHandle(kept);
 }
@@ -448,7 +450,7 @@ TEST(ProcessTests, InheritsHandlesWhenNoInheritList)
     const std::string handleValue = std::to_string(reinterpret_cast<uintptr_t>(sentinel));
 
     LaunchOptions opts;
-    opts.commandAndArgs = { gTestExePath, "--report-handle", handleValue, outFile.Path() };
+    opts.commandAndArgs = { gTestExePath, "--signal-event", handleValue, outFile.Path() };
     // inheritHandles left empty => no restriction; the inheritable sentinel crosses.
     if (const char* sr = std::getenv("SystemRoot"))
         opts.environment["SystemRoot"] = sr;
@@ -459,9 +461,11 @@ TEST(ProcessTests, InheritsHandlesWhenNoInheritList)
     ASSERT_TRUE(proc->Launch(opts));
     int exitCode = -1;
     ASSERT_TRUE(proc->WaitFor(10000, exitCode));
+    EXPECT_EQ(exitCode, 0);
 
-    EXPECT_EQ(readFile(outFile.Path()), "USABLE")
-      << "inheritable handle did not cross when no inherit list was set";
+    EXPECT_EQ(readFile(outFile.Path()), "SIGNALED");
+    EXPECT_EQ(WaitForSingleObject(sentinel, 0), WAIT_OBJECT_0)
+      << "sentinel event was not signaled when no inherit list was set";
     CloseHandle(sentinel);
 }
 #endif

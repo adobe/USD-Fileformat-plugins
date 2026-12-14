@@ -134,7 +134,7 @@ public:
                                         const EngineImageBuffer& ownedBuffer) const = 0;
 
     //! Extra metadata a backend can offer collaborating Hydra renderers (e.g. a zero-copy GPU
-    //! texture handle for Eclair). `getBuffer` is a lazy accessor equivalent to getResultBuffer()
+    //! texture handle). `getBuffer` is a lazy accessor equivalent to getResultBuffer()
     //! -- call it only if `key` actually requires the CPU buffer, since evaluating it can be
     //! costly (or log an error) before a result is ready. Returns false if `key` isn't recognized
     //! by this backend (default: nothing is recognized, `getBuffer` is never called).

@@ -43,8 +43,7 @@ namespace adobe::usd {
 // own safe import depth, so the emitted prim hierarchy is held to a conservative depth (< 100) with
 // margin. Depth beyond the limit is handled gracefully (nodes skipped with a warning, see below),
 // never crashed; only very deep hierarchies (rare) are trimmed. If a downstream consumer's safe
-// depth changes, retune here and update the boundary in the FbxAssetTests node-depth-cap tests to
-// match. (Rationale for the specific value lives in the PR/ticket, not in this mirrored source.)
+// depth changes, retune here and update the corresponding node-depth-cap tests to match.
 constexpr int maxUsdPrimDepth = 96;
 
 // The node hierarchy is emitted under a file-named root prim (one level); the deepest node emits a

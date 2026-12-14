@@ -23,7 +23,7 @@ governing permissions and limitations under the License.
 #include <pxr/base/arch/export.h>
 
 // ARCH_EXPORT/ARCH_IMPORT mirror the plugin's api.h logic (USDSBSAR_EXPORTS is defined only when
-// building the plugin -- see sbsar/src/CMakeLists.txt and META/plugins/sbsar.meta.py).
+// building the plugin -- see sbsar/src/CMakeLists.txt).
 #if defined(PXR_STATIC)
 #define USDSBSAR_HOST_API
 #elif defined(USDSBSAR_EXPORTS)

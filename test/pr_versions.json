@@ -6,9 +6,6 @@
     { "os": "windows-2025", "usd_version": "2511" },
     { "os": "windows-2025", "usd_version": "2603" },
 
-    { "os": "macOS-14", "usd_version": "2511" },
-    { "os": "macOS-14", "usd_version": "2603" },
-
     { "os": "macOS-15", "usd_version": "2511" },
     { "os": "macOS-15", "usd_version": "2603" },
 
