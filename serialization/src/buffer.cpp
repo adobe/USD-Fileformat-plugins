@@ -12,6 +12,8 @@ governing permissions and limitations under the License.
 
 #include <serialization/buffer.h>
 
+#include <serialization/boundsCheck.h>
+
 #include <cstring>
 
 namespace adobe::usd::serialization {
@@ -93,10 +95,7 @@ BufferReader::BufferReader(const uint8_t* data, size_t size)
 bool
 BufferReader::ReadRaw(void* dest, size_t size)
 {
-    // Overflow-safe: _offset <= _size is an invariant, so compare against the
-    // remaining space rather than computing _offset + size (which can wrap when
-    // `size` is a length prefix near SIZE_MAX).
-    if (_error || size > _size - _offset) {
+    if (_error || !IsValidRange(_offset, size, _size)) {
         _error = true;
         return false;
     }
@@ -136,7 +135,7 @@ BufferReader::ReadString()
     if (_error || len == 0) {
         return {};
     }
-    if (len > _size - _offset) { // overflow-safe; see ReadRaw
+    if (!IsValidRange(_offset, len, _size)) {
         _error = true;
         return {};
     }

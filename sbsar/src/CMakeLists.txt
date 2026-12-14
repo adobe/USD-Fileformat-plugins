@@ -4,7 +4,10 @@ add_library(${PLUGIN_NAME} SHARED ${SRC})
 set(SBSAR_EXT_LIST "sbsar;Sbsar;SBSAR" PARENT_SCOPE)
 
 set(PUBLIC_HEADERS
-    api.h)
+  api.h)
+
+set(SBSAR_ENGINE_BACKEND_SRC sbsarEngine/blend/blendEngineBackend.cpp)
+
 target_sources(${PLUGIN_NAME}
     PRIVATE
     assetPath/assetPathParser.cpp
@@ -18,7 +21,7 @@ target_sources(${PLUGIN_NAME}
     config/sbsarConfigFactory.cpp
     config/sbsarConfigRegistry.cpp
 
-    sbsarEngine/sbsarEngine.cpp
+    ${SBSAR_ENGINE_BACKEND_SRC}
     sbsarEngine/sbsarPackageCache.cpp
     sbsarEngine/sbsarRender.cpp
     sbsarEngine/sbsarRenderThread.cpp
@@ -40,7 +43,9 @@ target_sources(${PLUGIN_NAME}
     ${PUBLIC_HEADERS})
 
 
-target_include_directories(${PLUGIN_NAME} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
+target_include_directories(${PLUGIN_NAME} PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 # target properties
 if (CMAKE_CXX_STANDARD)
@@ -163,7 +168,7 @@ configure_file(plugInfo.json.in plugInfo.json)
 set_property(TARGET ${PLUGIN_NAME} APPEND PROPERTY RESOURCE "${CMAKE_CURRENT_BINARY_DIR}/plugInfo.json")
 set_property(TARGET ${PLUGIN_NAME} APPEND PROPERTY RESOURCE_FILES "${CMAKE_CURRENT_BINARY_DIR}/plugInfo.json:plugInfo.json")
 
-set_target_properties(${PLUGIN_NAME} PROPERTIES PUBLIC_HEADER ${PUBLIC_HEADERS})
+set_target_properties(${PLUGIN_NAME} PROPERTIES PUBLIC_HEADER "${PUBLIC_HEADERS}")
 target_compile_definitions(${PLUGIN_NAME} PRIVATE USDSBSAR_EXPORTS)
 
 set_property(TARGET ${PLUGIN_NAME} APPEND PROPERTY RESOURCE_FILES "generatedSchema.usda")
@@ -197,6 +202,14 @@ if(USDSBSAR_ENABLE_INSTALL)
             RENAME plugInfo.json
             COMPONENT Runtime)
   endif()
+endif()
+
+if(USDSBSAR_ENABLE_INSTALL)
+  install(
+    FILES sbsarEngine/sbsarHostApi.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sbsarEngine
+    COMPONENT Devel)
+
 endif()
 
 # ##############################################################################

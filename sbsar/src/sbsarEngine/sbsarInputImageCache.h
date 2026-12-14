@@ -16,6 +16,10 @@ governing permissions and limitations under the License.
 #include <substance/framework/inputimage.h>
 namespace adobe::usd::sbsar {
 
+//! \brief Initialize the global input image cache before render-thread shutdown is registered.
+void
+initializeInputImageCache();
+
 //! \brief Load and cache image from a file.
 //! This function is safe to call from any thread and will load the image if it isn't in the
 //! cache yet. The cache size is controled by CacheSize. When the cache is full, 10 % of the oldest
@@ -34,7 +38,7 @@ USDSBSAR_API SubstanceAir::InputImage::SPtr
 getImageFromInputImageCache(std::size_t hash);
 
 //! \brief Get the resolved asset path for a cached image.
-//! Allows callers compiled with a different Substance platform (e.g. SAL) to retrieve
+//! Allows callers compiled with a different Substance platform to retrieve
 //! the original file path and re-load the image in their own platform context.
 //! \param hash The hash returned by addImageToInputImageCache().
 //! \return The resolved asset path, or an empty string if the hash is not in the cache.

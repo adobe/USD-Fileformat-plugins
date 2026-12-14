@@ -16,14 +16,9 @@ governing permissions and limitations under the License.
 
 #include <pxr/base/tf/diagnostic.h>
 
-#include <iomanip>
-#include <sstream>
-
 PXR_NAMESPACE_USING_DIRECTIVE
 
 namespace adobe::usd::sandbox {
-
-std::atomic<unsigned int> HostProtocol::sInstanceCount{ 0 };
 
 bool
 ValidateReportedAssetSize(size_t assetsSize, bool allowLargeAssets)
@@ -51,9 +46,7 @@ ValidateReportedAssetSize(size_t assetsSize, bool allowLargeAssets)
 
 HostProtocol::HostProtocol()
   : ProtocolBase("(HOST)")
-{
-    ++sInstanceCount;
-}
+{}
 
 HostProtocol::~HostProtocol()
 {
@@ -81,8 +74,7 @@ HostProtocol::LaunchProcess(const std::string& processPath,
                             const std::string& resolvedPath,
                             const std::string& unsafePluginRoot,
                             bool isExport,
-                            ipc::Process::PosixPreExecHook preExecHook,
-                            const std::string& commandPrefix)
+                            const hardening::LaunchHardening& hardening)
 {
     if (_state != HostState::Initialized) {
         TF_CODING_ERROR("(HOST) LaunchProcess called in wrong state");
@@ -102,13 +94,10 @@ HostProtocol::LaunchProcess(const std::string& processPath,
     // isExport
     std::vector<std::string> commandAndArgs;
 
-    if (!commandPrefix.empty()) {
-        // Parse prefix into tokens (for sandbox-exec -p "profile")
-        std::istringstream prefixStream(commandPrefix);
-        std::string token;
-        while (prefixStream >> std::quoted(token)) {
-            commandAndArgs.push_back(token);
-        }
+    // macOS prepends {sandbox-exec, -p, <profile>}; other platforms leave this empty. Each token is
+    // already a separate argv entry.
+    for (const std::string& arg : hardening.commandPrefixArgs) {
+        commandAndArgs.push_back(arg);
     }
 
     commandAndArgs.push_back(processPath);
@@ -118,12 +107,19 @@ HostProtocol::LaunchProcess(const std::string& processPath,
     commandAndArgs.push_back(_toParentPipe.writeEnd.ToString());
     commandAndArgs.push_back(isExport ? "true" : "false");
 
+    ipc::LaunchOptions launchOptions;
+    launchOptions.commandAndArgs = commandAndArgs;
+    launchOptions.environment = hardening.environment;
+    launchOptions.inheritHandles = { _toChildPipe.readEnd.Native(),
+                                     _toParentPipe.writeEnd.Native() };
+    launchOptions.preExecHook = hardening.preExecHook;
+
     _process = ipc::CreateSubprocess();
     if (!_process) {
         TF_WARN("(HOST) Failed to create process object");
         return false;
     }
-    if (!_process->Launch(commandAndArgs, preExecHook)) {
+    if (!_process->Launch(launchOptions)) {
         TF_WARN("(HOST) Failed to launch sandboxed process");
         return false;
     }
@@ -192,7 +188,7 @@ HostProtocol::ReceiveAssetSize(size_t& assetsSize, bool allowLargeAssets)
 }
 
 bool
-HostProtocol::CreateSharedMemory(const std::string& shmNamePrefix, size_t dataSize)
+HostProtocol::CreateSharedMemory(size_t dataSize)
 {
     if (_state != HostState::SizeReceived && _state != HostState::ArgsSent) {
         TF_CODING_ERROR("(HOST) CreateSharedMemory called in wrong state");
@@ -207,7 +203,8 @@ HostProtocol::CreateSharedMemory(const std::string& shmNamePrefix, size_t dataSi
         return false;
     }
 
-    _shmName = shmNamePrefix + std::to_string(sInstanceCount.load());
+    // "/UsdSHM_<pid in hex>_<12 random hex chars>" ("Local\UsdSHM_..." on Windows)
+    _shmName = ipc::MakeSharedMemoryName("UsdSHM_");
     _shmSize = dataSize;
 
     if (!_sharedMemory->Create(_shmName, dataSize)) {
@@ -252,7 +249,7 @@ HostProtocol::AnnounceSharedMemory()
 }
 
 bool
-HostProtocol::InitializeSharedMemory(const std::string& shmNamePrefix, size_t dataSize)
+HostProtocol::InitializeSharedMemory(size_t dataSize)
 {
     // Import convenience: the worker is the writer and the host blocks on ReceiveAssetSize before
     // calling this, so creating and announcing together is race-free here. Export must instead use
@@ -261,7 +258,7 @@ HostProtocol::InitializeSharedMemory(const std::string& shmNamePrefix, size_t da
         TF_CODING_ERROR("(HOST) InitializeSharedMemory called in wrong state");
         return false;
     }
-    return CreateSharedMemory(shmNamePrefix, dataSize) && AnnounceSharedMemory();
+    return CreateSharedMemory(dataSize) && AnnounceSharedMemory();
 }
 
 bool

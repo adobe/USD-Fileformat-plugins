@@ -17,7 +17,8 @@ governing permissions and limitations under the License.
 namespace adobe::usd::sbsar {
 //! \brief Prepare a graph instance for rendering: patch output formats and apply input parameters.
 //! Fast operation, no shared state access. Called under state->lock in the render thread.
-void USDSBSAR_API
+//! Returns false when an input parameter cannot be applied.
+bool USDSBSAR_API
 prepareGraph(SubstanceAir::Renderer& renderer,
              GraphInstanceData& instanceData,
              const ParsePathResult& sbsarParameters);

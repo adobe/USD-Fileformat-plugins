@@ -42,6 +42,30 @@
 
 
 
+## Import restrictions (external resources)
+
+To reduce the risk of a malicious asset reading files outside its own directory, the importer
+restricts the external-resource URIs it will follow for `buffers[].uri` and `images[].uri`. A URI is
+rejected when it is any of the following:
+
+* a parent-directory traversal (`../`, including Windows `..\`, trailing-dot/space variants such as
+  `.. `, and percent- or control-character-encoded forms)
+* an absolute or drive-relative path (`/etc/...`, `C:\...`, `C:/...`, `C:file`)
+* a UNC path (`\\host\share`, `//host/share`)
+* a remote scheme (`http://`, `https://`, `file://`, `ftp://`, ...)
+* a URI containing ASCII control characters
+
+Failure behavior differs by resource kind: a rejected **image** is skipped with a warning and the
+import continues (the texture is simply absent); a rejected **required buffer** fails the load, so
+the import fails outright rather than reading an untrusted file. Each external buffer or image is
+additionally capped at 512 MiB; a larger resource is rejected the same way.
+
+Because these checks resolve relative to the glTF file's own directory, imports done from an
+in-memory string (`ReadFromString`) or from inside a package (e.g. usdz) have no base directory to
+resolve against, and **all** external references are rejected — for those imports the asset must be
+fully self-contained, with every buffer and image embedded as a `data:` URI. For ordinary
+file-based imports, resources may instead be colocated at or below the glTF file's directory.
+
 ## Translation Notes
 
 **Import:**
@@ -67,32 +91,33 @@ During material import, the ASM shading model is used as an intermediate transpo
 | KHR_lights_punctual |✅|
 | KHR_materials_anisotropy |✅|
 | KHR_materials_clearcoat |✅|
-| KHR_materials_coat |✅|
-| KHR_materials_diffuse_roughness |✅|
-| KHR_materials_diffuse_transmission |✅|
+| KHR_materials_coat |✅|Draft extension|
+| KHR_materials_diffuse_roughness |✅|Draft extension|
+| KHR_materials_diffuse_transmission |✅|Legacy draft; Supported only for import. Export uses KHR_materials_scatter|
 | KHR_materials_dispersion |✅|
 | KHR_materials_emissive_strength |✅|
-| KHR_materials_fuzz |✅|
+| KHR_materials_fuzz |✅|Draft extension|
 | KHR_materials_ior |✅|
 | KHR_materials_iridescence |✅|
 | KHR_materials_sheen |✅|
+| KHR_materials_scatter |✅|Draft extension|
 | KHR_materials_specular |✅|
 | KHR_materials_transmission |
 | KHR_materials_unlit |✅|Imported as emissive in USD with metadata to ensure roundtripping exports an unlit, not emissive, material|
 | KHR_materials_variants |❌|
 | KHR_materials_volume |✅|
-| KHR_materials_volume_scatter |✅|
+| KHR_materials_volume_scatter |✅|Legacy draft; Supported only for import. Export uses KHR_materials_scatter|
 | KHR_mesh_quantization |❌|
 | KHR_texture_basisu |❌|
-| KHR_texture_transform |✅|Written to a UsdTransform2d node|
+| KHR_texture_transform |✅|Converted to the UsdTransform2d convention, accounting for the flipped V coordinate. See [UV transform conventions](../utils/README.md#uv-transform-conventions)|
 | KHR_xmp_json_ld |❌|
 | EXT_mesh_gpu_instancing |❌|
 | EXT_meshopt_compression |❌|
 | EXT_texture_webp |✅|
-| ADOBE_materials_clearcoat_specular |✅|
-| ADOBE_materials_clearcoat_tint |✅|
+| ADOBE_materials_clearcoat_specular |✅|Legacy draft; Supported only for import. Export uses KHR_materials_coat|
+| ADOBE_materials_clearcoat_tint |✅|Legacy draft; Supported only for import. Export uses KHR_materials_coat|
 | EXT_materials_clearcoat_color |✅|
-| KHR_materials_pbrSpecularGlossiness |✅|
+| KHR_materials_pbrSpecularGlossiness |✅|Import only. ASM and OpenPBR never export to spec-gloss|
 
 Anisotropy
 - Anisotropy Strength to ASM Level:
@@ -135,6 +160,31 @@ opacityThreshold → alphaCutoff
 Export can optionally make use glTF material extensions.
 
 During material export, the ASM shading model is used as an intermediate transport layer.
+
+On the native OpenPBR path, glTF volumes with finite, non-white attenuation use a generated
+coat to preserve base-color surface tint. This coat is marked in USD. If its properties
+still match the base surface and transmission weight, export restores the base tint and
+omits the synthetic coat. Edited coats and coats present in the original glTF remain explicit.
+For retained coats on absorbing volumes, export uses white base tint to avoid applying surface
+tint twice on re-import; glTF cannot independently represent diffuse albedo and transmission
+surface tint.
+Legacy `KHR_materials_diffuse_transmission` volumes preserve volume thickness, including
+thickness textures, even without specular transmission. They export using
+`KHR_materials_transmission` and `KHR_materials_scatter`; re-import represents their medium
+in OpenPBR's volumetric transmission slab rather than an active thin-walled subsurface slab.
+Diffuse-only volumes with no coat or a non-absorbing medium blend base albedo toward neutral
+white using the combined transmission texture and factor. Opaque texels keep their albedo,
+fully transmitting texels become white, and partial weights blend in linear color space.
+Non-absorbing transmission volumes with an authored coat use the same weight-driven blend,
+even when a positive transmission depth is authored in OpenPBR.
+This standard-only approximation cannot preserve independent OpenPBR diffuse and transmission
+controls at partial weights. White attenuation remains non-absorbing rather than introducing
+a small extinction coefficient.
+Legacy diffuse-transmission texture weights are moved from alpha to the red channel required
+by `KHR_materials_transmission`, retaining the weight factor.
+Transmission and coat weight textures both preserve their selected channel when exported to red.
+Scatter conversion failures, including oversized combined texture dimensions or failed
+intermediate encoding, reject import rather than publishing an incomplete material or image cache.
 
 If the material extensions are turned off, transmission is transcoded into opacity
 to preserve glass and similar translucent materials as best as possible.

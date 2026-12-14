@@ -1024,28 +1024,30 @@ addColorValueToExt(ExtMap& ext,
 bool
 exportTextureTransform(ExportGltfContext& ctx, const Input& input, ExtMap& extensions)
 {
-    if (input.image < 0) {
+    if (input.image < 0 || input.hasDefaultTransform()) {
         return false;
     }
 
-    float rot = 0.0f;
-    GfVec2f scale(1.0f);
-    GfVec2f trans(0.0f);
-    bool hasRot = false;
-    bool hasScale = false;
-    bool hasTrans = false;
-    if (input.uvRotation != kDefaultUvRotation) {
-        rot = input.uvRotation * deg2rad;
-        hasRot = true;
+    // Inverse of importTextureTransform: the glTF transform keeps the UsdTransform2d rotation
+    // and scale, and the V flip of the exported mesh moves the translation T to
+    // offset = (Tx - sy·sin a, 1 - Ty - sy·cos a).
+    const double theta = input.uvRotation * deg2rad;
+    const double sx = input.uvScale[0];
+    const double sy = input.uvScale[1];
+    const double ox = input.uvTranslation[0] - sy * std::sin(theta);
+    const double oy = 1.0 - input.uvTranslation[1] - sy * std::cos(theta);
+    if (!fitsInFloat(theta) || !fitsInFloat(sx) || !fitsInFloat(sy) || !fitsInFloat(ox) ||
+        !fitsInFloat(oy)) {
+        TF_WARN("Not exporting a UV transform that can't be represented as a "
+                "KHR_texture_transform");
+        return false;
     }
-    if (input.uvScale != kDefaultUvScale) {
-        scale = input.uvScale;
-        hasScale = scale[0] != 1.0f || scale[1] != 1.0f;
-    }
-    if (input.uvTranslation != kDefaultUvTranslation) {
-        trans = input.uvTranslation;
-        hasTrans = trans[0] != 0.0f || trans[1] != 0.0f;
-    }
+    const float rot = static_cast<float>(theta);
+    const GfVec2f scale(input.uvScale);
+    const GfVec2f trans(static_cast<float>(ox), static_cast<float>(oy));
+    const bool hasRot = rot != 0.0f;
+    const bool hasScale = sx != 1.0 || sy != 1.0;
+    const bool hasTrans = trans[0] != 0.0f || trans[1] != 0.0f;
 
     if (hasRot || hasScale || hasTrans) {
         ExtMap extMap;
@@ -1125,6 +1127,30 @@ addTextureToExt(ExportGltfContext& ctx,
     return false;
 }
 
+static bool
+repackScalarTextureToRed(InputTranslator& inputTranslator, Input& input)
+{
+    if (input.image < 0 || input.channel == AdobeTokens->r) {
+        return true;
+    }
+    const int channel = token2Channel(input.channel);
+    auto [valid, image] = inputTranslator.getDecodedImage(input.image);
+    Image red;
+    if (!valid || !imageExtractChannel(image, channel, 1.0f, 0.0f, red)) {
+        TF_WARN("Failed to extract image %d channel %d for glTF export", input.image, channel);
+        return false;
+    }
+    const std::string name =
+      "scalarRed-" + std::to_string(input.image) + "-" + std::to_string(channel);
+    input.image =
+      inputTranslator.addImage(std::move(red), name, name + ".png", ImageFormatPng, true);
+    input.scale = GfVec4f(input.scale[channel]);
+    input.bias = GfVec4f(input.bias[channel]);
+    input.channel = AdobeTokens->r;
+    input.colorspace = AdobeTokens->raw;
+    return true;
+}
+
 bool
 getBoolInputValue(const Input& input, bool defaultValue = false)
 {
@@ -1174,6 +1200,7 @@ struct VolumeMedium
     GfVec3f extinctionCoefficient = GfVec3f(0.0f);
     GfVec3f multiscatterAlbedo = GfVec3f(0.0f);
     float anisotropy = 0.0f;
+    float attenuationDistance = 0.0f;
 };
 
 float
@@ -1232,6 +1259,7 @@ resolveTransmissionVolumeMedium(const OpenPbrMaterial& m, VolumeMedium* medium)
                                             -std::log(transmissionColor[2]) / transmissionDepth);
     medium->multiscatterAlbedo = singleScatterToMultiscatter(singleScatterAlbedo, anisotropy);
     medium->anisotropy = anisotropy;
+    medium->attenuationDistance = transmissionDepth;
     return true;
 }
 
@@ -1328,14 +1356,19 @@ resolveAttenuationFromMedium(const VolumeMedium& medium,
                              GfVec3f* attenuationColor)
 {
     const GfVec3f& extinction = medium.extinctionCoefficient;
-    if (extinction[0] <= 0.0f && extinction[1] <= 0.0f && extinction[2] <= 0.0f) {
-        return false;
+    if (medium.attenuationDistance > 0.0f) {
+        // Preserve the transmission slab's color/depth parametrization: OpenPBR 1.1 scatter
+        // is scaled by -log(color), so normalizing the depth also changes the scatter input.
+        *attenuationDistance = medium.attenuationDistance;
+    } else {
+        if (extinction[0] <= 0.0f && extinction[1] <= 0.0f && extinction[2] <= 0.0f) {
+            return false;
+        }
+        const GfVec3f mfp(1.0f / std::max(extinction[0], kClampEpsilon),
+                          1.0f / std::max(extinction[1], kClampEpsilon),
+                          1.0f / std::max(extinction[2], kClampEpsilon));
+        *attenuationDistance = std::max(mfp[0], std::max(mfp[1], mfp[2]));
     }
-
-    const GfVec3f mfp(1.0f / std::max(extinction[0], kClampEpsilon),
-                      1.0f / std::max(extinction[1], kClampEpsilon),
-                      1.0f / std::max(extinction[2], kClampEpsilon));
-    *attenuationDistance = std::max(mfp[0], std::max(mfp[1], mfp[2]));
     *attenuationColor = clampColor01(GfVec3f(std::exp(-extinction[0] * (*attenuationDistance)),
                                              std::exp(-extinction[1] * (*attenuationDistance)),
                                              std::exp(-extinction[2] * (*attenuationDistance))));
@@ -1399,9 +1432,13 @@ exportClearcoatExtension(ExportGltfContext& ctx,
                          const OpenPbrMaterial& m,
                          tinygltf::Material& gm)
 {
+    Input coatWeight = m.coat_weight;
+    if (!repackScalarTextureToRed(inputTranslator, coatWeight)) {
+        return false;
+    }
     ExtMap ext;
     if (addTextureToExt(
-          ctx, inputTranslator, ext, m.coat_weight, "clearcoatTexture", "clearcoatFactor") |
+          ctx, inputTranslator, ext, coatWeight, "clearcoatTexture", "clearcoatFactor") |
         addTextureToExt(ctx,
                         inputTranslator,
                         ext,
@@ -1448,8 +1485,12 @@ exportCoatExtension(ExportGltfContext& ctx,
                     const OpenPbrMaterial& m,
                     tinygltf::Material& gm)
 {
+    Input coatWeight = m.coat_weight;
+    if (!repackScalarTextureToRed(inputTranslator, coatWeight)) {
+        return false;
+    }
     ExtMap ext;
-    if (!addTextureToExt(ctx, inputTranslator, ext, m.coat_weight, "coatTexture", "coatFactor")) {
+    if (!addTextureToExt(ctx, inputTranslator, ext, coatWeight, "coatTexture", "coatFactor")) {
         return false;
     }
     bool hasAdvancedCoatData = false;
@@ -1665,32 +1706,212 @@ exportIridescenceExtension(ExportGltfContext& ctx,
 }
 
 bool
-exportDiffuseTransmissionExtension(ExportGltfContext& ctx,
-                                   InputTranslator& inputTranslator,
-                                   const OpenPbrMaterial& m,
-                                   tinygltf::Material& gm,
-                                   bool thinWalled)
+exportScatterColorStrength(ExportGltfContext& ctx,
+                           InputTranslator& inputTranslator,
+                           const Input& color,
+                           const Input& strength,
+                           ExtMap& ext)
+{
+    const Input colorInput = color.isEmpty() ? Input{ VtValue(GfVec3f(1.0f)) } : color;
+    if (colorInput.image < 0 && strength.image < 0) {
+        return addTextureToExt(ctx,
+                               inputTranslator,
+                               ext,
+                               colorInput,
+                               "multiscatterColorTexture",
+                               "multiscatterColorFactor",
+                               1.0f) |
+               addTextureToExt(ctx,
+                               inputTranslator,
+                               ext,
+                               strength,
+                               "scatterStrengthTexture",
+                               "scatterStrengthFactor",
+                               0.0f);
+    }
+    Input packed;
+    if (!inputTranslator.translateColorAlpha(
+          "scatterColorStrength", colorInput, strength, packed, true)) {
+        TF_WARN("Failed to pack multiscatter color and strength");
+        return false;
+    }
+    packed.channel = AdobeTokens->rgb;
+    addTextureToExt(ctx,
+                    inputTranslator,
+                    ext,
+                    packed,
+                    "multiscatterColorTexture",
+                    "multiscatterColorFactor",
+                    1.0f);
+    const auto texture = ext.find("multiscatterColorTexture");
+    if (texture == ext.end()) {
+        TF_WARN("Failed to export packed multiscatter texture");
+        return false;
+    }
+    ext["scatterStrengthTexture"] = texture->second;
+    addFloatValueToExt(ext, "scatterStrengthFactor", packed.scale[3]);
+    return true;
+}
+
+// Thin-walled KHR_materials_scatter export.
+//
+// glTF has a single diffuse-scatter lobe (scatterStrengthFactor/Texture, blended against the
+// combined transmission from KHR_materials_transmission), but OpenPBR keeps specular transmission
+// (transmission_weight) and diffuse subsurface scattering (subsurface_weight) as separate lobes.
+// scatterStrength is authored as 1 - transmissionFraction, i.e. the fraction of the combined
+// transmission that is NOT attributable to the specular lobe. multiscatterColor and
+// scatterAnisotropy come directly from the subsurface slab, since the specular transmission lobe
+// itself carries no scattering color/anisotropy in the thin-walled case.
+bool
+exportThinWalledScatter(ExportGltfContext& ctx,
+                        InputTranslator& inputTranslator,
+                        const OpenPbrMaterial& m,
+                        ExtMap& ext)
+{
+    Input transmissionFraction;
+    if (!inputTranslator.translateTransmissionFraction("scatterTransmissionFraction",
+                                                       m.transmission_weight,
+                                                       m.subsurface_weight,
+                                                       transmissionFraction)) {
+        return false;
+    }
+
+    Input scatterStrength;
+    if (!inputTranslator.translateAffine(
+          "scatterStrength", transmissionFraction, -1.0f, 1.0f, scatterStrength, true)) {
+        TF_WARN("Failed to compute scatter strength for material '%s'", m.displayName.c_str());
+        return false;
+    }
+
+    bool hasData =
+      exportScatterColorStrength(ctx, inputTranslator, m.subsurface_color, scatterStrength, ext);
+
+    float anisotropy = 0.0f;
+    if (getInputValue(m.subsurface_scatter_anisotropy, &anisotropy) && anisotropy != 0.0f) {
+        addFloatValueToExt(ext, "scatterAnisotropy", anisotropy);
+        hasData = true;
+    }
+
+    return hasData;
+}
+
+// Volumetric KHR_materials_scatter export.
+//
+// transmission_scatter stores the single-scatter albedo pre-multiplied by extinctionTimesDepth
+// (= -log(transmission_color); see the OpenPBR-1.1-compat note in gltfImport.cpp), so the albedo
+// must be recovered before converting it to a multiscatter color. The transmission and subsurface
+// slabs are then blended into a single multiscatterColor using the same transmission fraction as
+// the thin-walled case, since glTF has no separate slab concept.
+bool
+computeTransmissionMultiscatterColor(InputTranslator& inputTranslator,
+                                     const OpenPbrMaterial& m,
+                                     Input& out)
+{
+    GfVec3f transmissionColor(1.0f);
+    if (!m.transmission_color.isEmpty() &&
+        !getInputValue(m.transmission_color, &transmissionColor)) {
+        return false;
+    }
+    transmissionColor = GfVec3f(std::clamp(transmissionColor[0], kClampEpsilon, 1.0f),
+                                std::clamp(transmissionColor[1], kClampEpsilon, 1.0f),
+                                std::clamp(transmissionColor[2], kClampEpsilon, 1.0f));
+    const GfVec3f extinctionTimesDepth(-std::log(transmissionColor[0]),
+                                       -std::log(transmissionColor[1]),
+                                       -std::log(transmissionColor[2]));
+
+    // Only the .scale/.bias metadata is rescaled here, so this works for both constant and
+    // textured transmission_scatter inputs without decoding any pixels.
+    Input singleScatterAlbedo = m.transmission_scatter;
+    for (int c = 0; c < 3; ++c) {
+        const float denom = std::max(extinctionTimesDepth[c], kClampEpsilon);
+        singleScatterAlbedo.scale[c] /= denom;
+        singleScatterAlbedo.bias[c] /= denom;
+    }
+
+    float anisotropy = 0.0f;
+    getInputValue(m.transmission_scatter_anisotropy, &anisotropy);
+    return inputTranslator.translateSingleScatterToMultiscatter("scatterTransmissionMultiscatter",
+                                                                singleScatterAlbedo,
+                                                                anisotropy,
+                                                                out,
+                                                                /*intermediate=*/true);
+}
+
+bool
+exportVolumetricScatter(ExportGltfContext& ctx,
+                        InputTranslator& inputTranslator,
+                        const OpenPbrMaterial& m,
+                        ExtMap& ext)
+{
+    Input transmissionFraction;
+    if (!inputTranslator.translateTransmissionFraction("scatterTransmissionFraction",
+                                                       m.transmission_weight,
+                                                       m.subsurface_weight,
+                                                       transmissionFraction)) {
+        return false;
+    }
+
+    const bool hasTransmissionScatter =
+      isEnabledInput(m.transmission_weight) && isEnabledInput(m.transmission_scatter);
+    const bool hasSubsurfaceScatter =
+      isEnabledInput(m.subsurface_weight) && !m.subsurface_color.isEmpty();
+
+    if (!hasTransmissionScatter && !hasSubsurfaceScatter) {
+        return false;
+    }
+    Input transmissionMultiscatter{ VtValue(GfVec3f(0.0f)) };
+    if (hasTransmissionScatter &&
+        !computeTransmissionMultiscatterColor(inputTranslator, m, transmissionMultiscatter)) {
+        TF_WARN("Failed to convert scatter color for material '%s'", m.displayName.c_str());
+        return false;
+    }
+    const Input subsurfaceColor =
+      hasSubsurfaceScatter ? m.subsurface_color : Input{ VtValue(GfVec3f(0.0f)) };
+    Input multiscatterColor;
+    float fraction = 0.0f;
+    const bool constantFraction =
+      transmissionFraction.image < 0 && getInputValue(transmissionFraction, &fraction);
+    if (constantFraction && fraction == 0.0f) {
+        multiscatterColor = subsurfaceColor;
+    } else if (constantFraction && fraction == 1.0f) {
+        multiscatterColor = transmissionMultiscatter;
+    } else if (!inputTranslator.translateLerp("scatterMultiscatterColor",
+                                              subsurfaceColor,
+                                              transmissionMultiscatter,
+                                              transmissionFraction,
+                                              multiscatterColor,
+                                              true,
+                                              true)) {
+        TF_WARN("Failed to blend scatter colors for material '%s'", m.displayName.c_str());
+        return false;
+    }
+    // Strength is baked into the multiscatter color on import. Export the equivalent
+    // representation with unit strength; omitting it would disable scattering.
+    if (!exportScatterColorStrength(
+          ctx, inputTranslator, multiscatterColor, Input{ VtValue(1.0f) }, ext)) {
+        return false;
+    }
+
+    VolumeMedium medium;
+    if (resolveVolumeMedium(m, &medium) && medium.anisotropy != 0.0f) {
+        addFloatValueToExt(ext, "scatterAnisotropy", medium.anisotropy);
+    }
+
+    return true;
+}
+
+bool
+exportScatterExtension(ExportGltfContext& ctx,
+                       InputTranslator& inputTranslator,
+                       const OpenPbrMaterial& m,
+                       tinygltf::Material& gm,
+                       bool thinWalled)
 {
     ExtMap ext;
-    if (addTextureToExt(ctx,
-                        inputTranslator,
-                        ext,
-                        m.subsurface_weight,
-                        "diffuseTransmissionTexture",
-                        "diffuseTransmissionFactor",
-                        0.0f)) {
-        // subsurface_color maps to diffuseTransmissionColor only in the thin-walled case.
-        // For volumetric materials the scattering color is handled by the volume scatter extension.
-        if (thinWalled) {
-            addTextureToExt(ctx,
-                            inputTranslator,
-                            ext,
-                            m.subsurface_color,
-                            "diffuseTransmissionColorTexture",
-                            "diffuseTransmissionColorFactor",
-                            1.0f);
-        }
-        addMaterialExt(ctx, gm, "KHR_materials_diffuse_transmission", ext);
+    const bool hasData = thinWalled ? exportThinWalledScatter(ctx, inputTranslator, m, ext)
+                                    : exportVolumetricScatter(ctx, inputTranslator, m, ext);
+    if (hasData) {
+        addMaterialExt(ctx, gm, "KHR_materials_scatter", ext);
         return true;
     }
 
@@ -1806,17 +2027,60 @@ exportTransmissionExtension(ExportGltfContext& ctx,
     return false;
 }
 
+// glTF has a single transmission lobe, but OpenPBR models specular transmission
+// (transmission_weight) and diffuse transmission through subsurface scattering (subsurface_weight)
+// separately. Combine them via a probabilistic OR (a photon gets through if either the specular
+// or the diffuse-scattered path lets it through):
+//   combined = lerp(subsurface_weight, 1, transmission_weight)
+//            = subsurface_weight + transmission_weight * (1 - subsurface_weight)
+bool
+computeCombinedTransmissionWeight(InputTranslator& inputTranslator,
+                                  const OpenPbrMaterial& m,
+                                  Input& out)
+{
+    if (m.subsurface_weight.isEmpty()) {
+        out = m.transmission_weight;
+        return !out.isEmpty();
+    }
+    if (m.transmission_weight.isEmpty()) {
+        out = m.subsurface_weight;
+        return !out.isEmpty();
+    }
+
+    Input one;
+    one.value = 1.0f;
+    if (!inputTranslator.translateLerp("transmissionCombined",
+                                       m.subsurface_weight,
+                                       one,
+                                       m.transmission_weight,
+                                       out,
+                                       /*intermediate=*/true,
+                                       /*linearize=*/false)) {
+        out = m.transmission_weight;
+    }
+    return !out.isEmpty();
+}
+
 bool
 exportTransmissionExtension(ExportGltfContext& ctx,
                             InputTranslator& inputTranslator,
                             const OpenPbrMaterial& m,
                             tinygltf::Material& gm)
 {
+    Input combinedTransmission;
+    if (!computeCombinedTransmissionWeight(inputTranslator, m, combinedTransmission)) {
+        return false;
+    }
+
+    if (!repackScalarTextureToRed(inputTranslator, combinedTransmission)) {
+        return false;
+    }
+
     ExtMap ext;
     if (addTextureToExt(ctx,
                         inputTranslator,
                         ext,
-                        m.transmission_weight,
+                        combinedTransmission,
                         "transmissionTexture",
                         "transmissionFactor")) {
         // If no transmission factor was associated with the input, we author a factor of 1.0 to
@@ -1873,66 +2137,6 @@ exportVolumeExtension(ExportGltfContext& ctx,
 
     if (hasData) {
         addMaterialExt(ctx, gm, "KHR_materials_volume", ext);
-        return true;
-    }
-
-    return false;
-}
-
-bool
-exportVolumeScatterExtension(ExportGltfContext& ctx,
-                             InputTranslator& inputTranslator,
-                             const OpenPbrMaterial& m,
-                             tinygltf::Material& gm)
-{
-    ExtMap ext;
-    bool hasData = false;
-
-    // Texture export cannot depend on resolving a constant medium, since a textured
-    // transmission_scatter or subsurface_color input will intentionally not round-trip through the
-    // constant-value path.
-    if (isEnabledInput(m.transmission_weight) && m.transmission_scatter.image >= 0) {
-        float anisotropy = 0.0f;
-        getInputValue(m.transmission_scatter_anisotropy, &anisotropy);
-        Input multiscatterTexture;
-        if (inputTranslator.translateSingleScatterToMultiscatter("multiscatterColorTexture",
-                                                                 m.transmission_scatter,
-                                                                 anisotropy,
-                                                                 multiscatterTexture)) {
-            hasData |= addTextureToExt(ctx,
-                                       inputTranslator,
-                                       ext,
-                                       multiscatterTexture,
-                                       "multiscatterColorTexture",
-                                       "multiscatterColorFactor",
-                                       0.0f);
-        }
-    } else if (isEnabledInput(m.subsurface_weight) && m.subsurface_color.image >= 0) {
-        // This fallback is only correct for the subsurface-only case. If both lobes are
-        // textured, a true coefficient-space texture blend would be needed here.
-        hasData |= addTextureToExt(ctx,
-                                   inputTranslator,
-                                   ext,
-                                   m.subsurface_color,
-                                   "multiscatterColorTexture",
-                                   "multiscatterColorFactor",
-                                   0.0f);
-    }
-
-    VolumeMedium medium;
-    if (resolveVolumeMedium(m, &medium)) {
-        if (medium.multiscatterAlbedo != GfVec3f(0.0f)) {
-            addColorValueToExt(ext, "multiscatterColorFactor", medium.multiscatterAlbedo);
-            hasData = true;
-        }
-        if (medium.anisotropy != 0.0f) {
-            addFloatValueToExt(ext, "scatterAnisotropy", medium.anisotropy);
-            hasData = true;
-        }
-    }
-
-    if (hasData) {
-        addMaterialExt(ctx, gm, "KHR_materials_volume_scatter", ext);
         return true;
     }
 
@@ -2033,6 +2237,36 @@ isSupportedGLTFImageFormat(const adobe::usd::ImageFormat format)
     }
 }
 
+static bool
+matchesTintInput(const Input& a, const Input& b)
+{
+    return a.value == b.value && a.image == b.image && a.uvIndex == b.uvIndex &&
+           a.channel == b.channel && a.wrapS == b.wrapS && a.wrapT == b.wrapT &&
+           a.minFilter == b.minFilter && a.magFilter == b.magFilter &&
+           a.colorspace == b.colorspace && a.scale == b.scale && a.bias == b.bias &&
+           a.uvRotation == b.uvRotation && a.uvScale == b.uvScale &&
+           a.uvTranslation == b.uvTranslation;
+}
+
+static bool
+canRestoreTransmissionTint(const OpenPbrMaterial& m)
+{
+    // The marker alone is not enough: edits to any generated coat property must survive export.
+    return m.clearcoatModelsTransmissionTint && !getBoolInputValue(m.geometry_thin_walled, false) &&
+           getFloatInputValue(m.transmission_depth, 0.0f) > 0.0f && m.base_weight.image < 0 &&
+           getFloatInputValue(m.base_weight, 1.0f) == 1.0f && m.subsurface_weight.image < 0 &&
+           getFloatInputValue(m.subsurface_weight, 0.0f) == 0.0f &&
+           matchesTintInput(m.coat_color, m.base_color) &&
+           matchesTintInput(m.coat_weight, m.transmission_weight) &&
+           matchesTintInput(m.coat_roughness, m.specular_roughness) &&
+           matchesTintInput(m.coat_roughness_anisotropy, m.specular_roughness_anisotropy) &&
+           matchesTintInput(m.coat_ior, m.specular_ior) &&
+           matchesTintInput(m.geometry_coat_normal, m.geometry_normal) &&
+           matchesTintInput(m.geometry_coat_tangent, m.geometry_tangent) &&
+           m.coat_darkening.image < 0 && getFloatInputValue(m.coat_darkening, 1.0f) == 0.0f &&
+           m.coatSpecularLevel.isEmpty();
+}
+
 void
 exportMaterials(ExportGltfContext& ctx)
 {
@@ -2048,6 +2282,8 @@ exportMaterials(ExportGltfContext& ctx)
         const Material* material = useOpenPbr ? nullptr : &ctx.usd->materials[i];
         const OpenPbrMaterial* openPbrMaterial =
           useOpenPbr ? &ctx.usd->openPbrMaterials[i] : nullptr;
+        const bool restoreTransmissionTint = useOpenPbr && ctx.options.useMaterialExtensions &&
+                                             canRestoreTransmissionTint(*openPbrMaterial);
         if (useOpenPbr) {
             gm.name = getNodeName(*openPbrMaterial);
         } else {
@@ -2085,14 +2321,37 @@ exportMaterials(ExportGltfContext& ctx)
 
         const Input& metallicInput =
           useOpenPbr ? openPbrMaterial->base_metalness : material->metallic;
+        // The combined transmission weight (specular transmission_weight plus diffuse
+        // subsurface_weight) is what actually ends up as glTF's transmissionFactor/Texture, so it
+        // is also what should drive the baseColor tint blend below and the opacity fallback.
+        Input combinedTransmissionWeight;
+        if (useOpenPbr) {
+            computeCombinedTransmissionWeight(
+              inputTranslator, *openPbrMaterial, combinedTransmissionWeight);
+        }
         const Input& transmissionInput =
-          useOpenPbr ? openPbrMaterial->transmission_weight : material->transmission;
+          useOpenPbr ? combinedTransmissionWeight : material->transmission;
         const bool isUnlit = useOpenPbr ? openPbrMaterial->isUnlit : material->isUnlit;
 
         bool thinWalled = false;
         if (useOpenPbr) {
             thinWalled = getBoolInputValue(openPbrMaterial->geometry_thin_walled, false);
         }
+        const bool hasSubsurfaceVolume =
+          useOpenPbr && !thinWalled && isEnabledInput(openPbrMaterial->subsurface_weight) &&
+          getFloatInputValue(openPbrMaterial->subsurface_radius, 0.0f) > 0.0f;
+        const bool exportDiffuseOnlyVolume = ctx.options.useMaterialExtensions &&
+                                             hasSubsurfaceVolume &&
+                                             !isEnabledInput(openPbrMaterial->transmission_weight);
+        VolumeMedium diffuseVolumeMedium;
+        float diffuseAttenuationDistance = 0.0f;
+        GfVec3f diffuseAttenuationColor(1.0f);
+        const bool blendDiffuseVolumeTint =
+          exportDiffuseOnlyVolume &&
+          resolveSubsurfaceVolumeMedium(*openPbrMaterial, &diffuseVolumeMedium) &&
+          resolveAttenuationFromMedium(
+            diffuseVolumeMedium, &diffuseAttenuationDistance, &diffuseAttenuationColor) &&
+          diffuseAttenuationColor == GfVec3f(1.0f);
         // In glTF, baseColor tints transmission, but in OpenPBR, base_color is the surface albedo
         // and does not directly tint transmission. To avoid the glTF renderer incorrectly tinting
         // transmitted light with the surface color, we blend base_color toward the appropriate
@@ -2103,28 +2362,69 @@ exportMaterials(ExportGltfContext& ctx)
         //     and base_color should not contribute.
         // The result is used in place of diffuseColor when writing the glTF baseColor.
         Input transmissionAdjustedBaseColor;
-        if (useOpenPbr && !isUnlit && isEnabledInput(transmissionInput)) {
-            const float transmissionDepth =
-              getFloatInputValue(openPbrMaterial->transmission_depth, 0.0f);
-            const bool isThinWalledOrZeroDepth = thinWalled || transmissionDepth == 0.0f;
-
-            Input target;
-            if (isThinWalledOrZeroDepth && !openPbrMaterial->transmission_color.isEmpty()) {
-                // Use transmission_color as the tint target for thin-walled materials.
-                target = openPbrMaterial->transmission_color;
+        if (useOpenPbr && !isUnlit && !restoreTransmissionTint &&
+            isEnabledInput(transmissionInput)) {
+            // isEnabledInput() only checks a connection exists, not that the weight matters, and
+            // this blend permanently bakes the texture and scale together, so check the value.
+            static const float kNegligibleTransmissionWeight = 0.001f;
+            float maxEffectiveWeight = 1.0f;
+            int weightChannel = token2Channel(transmissionInput.channel);
+            if (weightChannel >= 0) {
+                auto [minWeight, maxWeight] = inputTranslator.computeRange(transmissionInput);
+                const float rawMinWeight = minWeight[weightChannel];
+                const float rawMaxWeight = maxWeight[weightChannel];
+                if (rawMinWeight <= rawMaxWeight) {
+                    // A negative scale reverses which end of the range maps to the maximum.
+                    const float scale = transmissionInput.scale[weightChannel];
+                    const float bias = transmissionInput.bias[weightChannel];
+                    const float rawWeightAtMax = scale >= 0.0f ? rawMaxWeight : rawMinWeight;
+                    maxEffectiveWeight = scale * rawWeightAtMax + bias;
+                }
             } else {
-                // Use white so base_color has no effect on the transmission tint.
-                target.value = GfVec3f(1.0f, 1.0f, 1.0f);
+                maxEffectiveWeight = getFloatInputValue(transmissionInput, 0.0f);
             }
 
-            if (!inputTranslator.translateLerp("baseColorTransmissionAdjusted",
-                                               diffuseColor,
-                                               target,
-                                               transmissionInput,
-                                               transmissionAdjustedBaseColor,
-                                               true,
-                                               true)) {
-                transmissionAdjustedBaseColor = diffuseColor;
+            const float transmissionDepth =
+              getFloatInputValue(openPbrMaterial->transmission_depth, 0.0f);
+            const bool isThinWalledOrZeroDepth =
+              thinWalled || (transmissionDepth == 0.0f && !hasSubsurfaceVolume);
+            const Input& transmissionColorInput = openPbrMaterial->transmission_color;
+            GfVec3f transmissionColor(1.0f);
+            const bool nonAbsorbingTransmissionVolume =
+              !hasSubsurfaceVolume && transmissionColorInput.image < 0 &&
+              (transmissionColorInput.isEmpty() ||
+               (getInputValue(transmissionColorInput, &transmissionColor) &&
+                transmissionColor == GfVec3f(1.0f)));
+            if (ctx.options.useMaterialExtensions && !blendDiffuseVolumeTint &&
+                !nonAbsorbingTransmissionVolume && !isThinWalledOrZeroDepth &&
+                (openPbrMaterial->clearcoatModelsTransmissionTint ||
+                 !openPbrMaterial->coat_weight.isEmpty())) {
+                // A retained coat on an absorbing volume already carries the surface tint.
+                // Leaving residual tint in baseColor would apply it again on import. This
+                // also applies when an edit has disabled the generated coat.
+                transmissionAdjustedBaseColor.value = GfVec3f(1.0f);
+            } else if (maxEffectiveWeight > kNegligibleTransmissionWeight) {
+
+                Input target;
+                if (isThinWalledOrZeroDepth && !openPbrMaterial->transmission_color.isEmpty()) {
+                    // Use transmission_color as the tint target for thin-walled materials.
+                    target = openPbrMaterial->transmission_color;
+                } else {
+                    // Use white so base_color has no effect on the transmission tint.
+                    target.value = GfVec3f(1.0f, 1.0f, 1.0f);
+                }
+
+                if (thinWalled || !matchesTintInput(diffuseColor, target)) {
+                    if (!inputTranslator.translateLerp("baseColorTransmissionAdjusted",
+                                                       diffuseColor,
+                                                       target,
+                                                       transmissionInput,
+                                                       transmissionAdjustedBaseColor,
+                                                       true,
+                                                       true)) {
+                        transmissionAdjustedBaseColor = diffuseColor;
+                    }
+                }
             }
         }
 
@@ -2424,21 +2724,27 @@ exportMaterials(ExportGltfContext& ctx)
               ctx, roughnessMetallic, gm.pbrMetallicRoughness.metallicRoughnessTexture.extensions);
         }
 
-        if (diffuseColor.image >= 0 && diffuseColor.scale != kDefaultTexScale) {
-            gm.pbrMetallicRoughness.baseColorFactor.resize(4, 1);
-            gm.pbrMetallicRoughness.baseColorFactor[0] = diffuseColor.scale[0];
-            gm.pbrMetallicRoughness.baseColorFactor[1] = diffuseColor.scale[1];
-            gm.pbrMetallicRoughness.baseColorFactor[2] = diffuseColor.scale[2];
-        } else if (diffuseColor.value.IsHolding<GfVec3f>()) {
-            GfVec4f value = baseColor.value.UncheckedGet<GfVec4f>();
-            gm.pbrMetallicRoughness.baseColorFactor.resize(4, 1);
-            gm.pbrMetallicRoughness.baseColorFactor[0] = value[0];
-            gm.pbrMetallicRoughness.baseColorFactor[1] = value[1];
-            gm.pbrMetallicRoughness.baseColorFactor[2] = value[2];
+        // A textured input's value is the texture reader's fallback, not a factor.
+        GfVec3f baseColorFactor(1.0f);
+        if (baseColor.image >= 0) {
+            baseColorFactor = GfVec3f(baseColor.scale[0], baseColor.scale[1], baseColor.scale[2]);
+        } else if (!getInputValue(baseColor, &baseColorFactor)) {
+            GfVec4f rgba;
+            if (getInputValue(baseColor, &rgba)) {
+                baseColorFactor = GfVec3f(rgba[0], rgba[1], rgba[2]);
+            }
         }
-        if (opacity.image >= 0 && opacity.scale != kDefaultTexScale) {
+        if (baseColorFactor != GfVec3f(1.0f)) {
             gm.pbrMetallicRoughness.baseColorFactor.resize(4, 1);
-            gm.pbrMetallicRoughness.baseColorFactor[3] = opacity.scale[3];
+            gm.pbrMetallicRoughness.baseColorFactor[0] = baseColorFactor[0];
+            gm.pbrMetallicRoughness.baseColorFactor[1] = baseColorFactor[1];
+            gm.pbrMetallicRoughness.baseColorFactor[2] = baseColorFactor[2];
+        }
+        if (opacity.image >= 0) {
+            if (opacity.scale != kDefaultTexScale) {
+                gm.pbrMetallicRoughness.baseColorFactor.resize(4, 1);
+                gm.pbrMetallicRoughness.baseColorFactor[3] = opacity.scale[3];
+            }
         } else if (opacity.value.IsHolding<float>()) {
             float value = opacity.value.UncheckedGet<float>();
             gm.pbrMetallicRoughness.baseColorFactor.resize(4, 1);
@@ -2484,8 +2790,10 @@ exportMaterials(ExportGltfContext& ctx)
             gm.emissiveFactor[1] = value[1];
             gm.emissiveFactor[2] = value[2];
         }
-        if (occlusionInput.image >= 0 && occlusionInput.scale != kDefaultTexScale) {
-            gm.occlusionTexture.strength = occlusionInput.scale[0];
+        if (occlusionInput.image >= 0) {
+            if (occlusionInput.scale != kDefaultTexScale) {
+                gm.occlusionTexture.strength = occlusionInput.scale[0];
+            }
         } else if (occlusionInput.value.IsHolding<float>()) {
             float value = occlusionInput.value.UncheckedGet<float>();
             gm.occlusionTexture.strength = value;
@@ -2534,11 +2842,9 @@ exportMaterials(ExportGltfContext& ctx)
                 exportIridescenceExtension(ctx, inputTranslator, *openPbrMaterial, gm);
                 exportSpecularExtension(ctx, inputTranslator, *openPbrMaterial, gm);
                 exportTransmissionExtension(ctx, inputTranslator, *openPbrMaterial, gm);
-                exportDiffuseTransmissionExtension(
-                  ctx, inputTranslator, *openPbrMaterial, gm, thinWalled);
+                exportScatterExtension(ctx, inputTranslator, *openPbrMaterial, gm, thinWalled);
                 if (!thinWalled) {
                     exportVolumeExtension(ctx, inputTranslator, *openPbrMaterial, gm);
-                    exportVolumeScatterExtension(ctx, inputTranslator, *openPbrMaterial, gm);
                     exportDispersionExtension(ctx, inputTranslator, *openPbrMaterial, gm);
                 }
             } else {
@@ -2563,7 +2869,8 @@ exportMaterials(ExportGltfContext& ctx)
             // tinting of transmission (something ASM natively doesn't support), then we should
             // not export the clearcoat to GLTF here, since the shading model there will do the
             // tint by default and the clearcoat is redundant at best, if not wrong.
-            bool exportClearcoat = useOpenPbr ? true : !material->clearcoatModelsTransmissionTint;
+            bool exportClearcoat =
+              useOpenPbr ? !restoreTransmissionTint : !material->clearcoatModelsTransmissionTint;
             if (exportClearcoat) {
                 if (useOpenPbr) {
                     exportClearcoatExtension(ctx, inputTranslator, *openPbrMaterial, gm);
@@ -3042,12 +3349,21 @@ exportMeshes(ExportGltfContext& ctx)
             }
         }
 
-        if (mesh.subsets.size()) {
-            primitives.resize(mesh.subsets.size());
-            for (size_t j = 0; j < mesh.subsets.size(); j++) {
-                Subset& subset = mesh.subsets[j];
+        // A subset with no faces (e.g. all its face indices were out of range) would become a
+        // primitive without an index accessor, which glTF draws as an unindexed triangle list of
+        // the raw positions. Skip such subsets, and export the whole mesh if none have faces.
+        std::vector<size_t> nonEmptySubsets;
+        for (size_t j = 0; j < mesh.subsets.size(); j++) {
+            if (!mesh.subsets[j].indices.empty()) {
+                nonEmptySubsets.push_back(j);
+            }
+        }
+        if (!nonEmptySubsets.empty()) {
+            primitives.resize(nonEmptySubsets.size());
+            for (size_t p = 0; p < nonEmptySubsets.size(); p++) {
+                Subset& subset = mesh.subsets[nonEmptySubsets[p]];
                 exportPrimitive(ctx,
-                                primitives[j],
+                                primitives[p],
                                 i,
                                 mesh,
                                 subset.indices,

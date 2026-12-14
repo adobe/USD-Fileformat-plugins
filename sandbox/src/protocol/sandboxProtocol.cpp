@@ -118,6 +118,17 @@ SandboxProtocol::ReceiveAndConnectSharedMemory()
         return false;
     }
 
+    // Both processes have the region mapped now, so make it anonymous: otherwise it would outlive
+    // them if the host crashed before cleaning up. The host still removes the name during cleanup.
+    // No-op on Windows (unlike POSIX, Windows frees even named regions once their last handle
+    // closes).
+    if (!_sharedMemory->MakeAnonymous()) {
+        TF_WARN(
+          "(SANDBOX) Failed to make shared memory '%s' anonymous; it will persist until reboot "
+          "if the host crashes before cleaning up",
+          msg.name.c_str());
+    }
+
     _state = SandboxState::ShmConnected;
     TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY, "(SANDBOX) Connected to shared memory\n");
     return true;

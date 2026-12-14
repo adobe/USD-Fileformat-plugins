@@ -1,3 +1,63 @@
+v2026.12  December 8th, 2026
+
+Features
+    gltf
+        - Add KHR_materials_scatter import and export
+    obj
+        - Avoid quadratic resize/copy of the color buffer on import
+    sandbox
+        - Scrub the sandboxed process environment before launch
+        - Forward sandboxed plugins' SdfMetadata through the proxy
+    utils
+        - Complete ASM v4 coverage for the legacy Material path
+
+Fixes
+    all
+        - Apply consistent UV transform conventions for MaterialX place2d, glTF and FBX
+        - Convert spec-gloss textures of different sizes
+        - Ignore out-of-range GeomSubset face indices
+        - Don't export a texture reader's fallback color as a material factor
+    fbx
+        - Bound importer recursion depth to prevent stack overflow
+        - Prevent integer overflow and out-of-bounds write in skinning import
+        - Preserve scalar metalness through FBX round-trip
+    gltf
+        - Bounds-check the GLB header and guard byteLength parsing
+        - Harden accessor reads, allocations, and image bounds on import
+        - Reject unsafe external-resource URIs on import
+        - Skip OpenPBR transmission base-color blend when transmission weight is negligible
+    obj
+        - Normalize and reject unsafe mtllib and texture paths
+    ply
+        - Skip incomplete vertex property groups on import
+        - Validate ASCII PLY data rows before parsing to prevent an import crash
+    sandbox
+        - Use unique, exclusive shared memory names
+        - Render procedural textures on the host for sandboxed export
+        - Improve sandbox failure handling and make texture resolution best effort
+        - Resolve sandbox library roots relative to SandboxedProcess for import and export
+    sbsar
+        - Respect each image output's declared color encoding
+        - Fix how the SdfValueTypeName is derived for constant SBSAR values
+        - Fix warnings during render thread shutdown
+    utils
+        - Validate mesh topology before geometry helpers
+        - Detect procedural textures without relying on the .sbsar extension
+        - Declare ND_UsdUVTexture_23 fallback/scale/bias as color4f
+        - Fix a potential compilation issue on Linux
+
+Docs
+    fbx
+        - Document how FBX texture translation, rotation and scaling are interpreted
+    obj
+        - Document which mtllib and texture paths are rejected on import
+    sandbox
+        - Document the sandboxed export warning, worker environment, and SandboxLibraryPath roots
+    sbsar
+        - Document output texture encoding
+    utils
+        - Document UV transform conventions across formats
+
 v2026.07  July 17th, 2026
 
 Features

@@ -18,10 +18,12 @@ governing permissions and limitations under the License.
 #include <fileformatutils/featureFlags.h>
 #include <fileformatutils/images.h>
 #include <fileformatutils/materials.h>
+#include <fileformatutils/pathUtils.h>
 #include <fileformatutils/usdData.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <pxr/base/gf/math.h>
 #include <pxr/base/tf/fileUtils.h>
 #include <pxr/base/tf/pathUtils.h>
 #include <pxr/base/tf/stringUtils.h>
@@ -30,6 +32,35 @@ governing permissions and limitations under the License.
 using namespace PXR_NS;
 using namespace fbxsdk;
 namespace adobe::usd {
+
+// Maximum USD prim (namespace) depth an imported node hierarchy may emit. Without it, a crafted FBX
+// whose node hierarchy is chained thousands of levels deep recurses without bound and exhausts the
+// stack during import; and even when import survives on a large main-thread stack, the produced
+// stage overflows downstream USD traversal / bounding-box recursion when it is later rendered.
+//
+// The ceiling is set by the most stack-constrained consumer of the produced stage, not by what the
+// importer itself can survive: some downstream stage traversals overflow well below the importer's
+// own safe import depth, so the emitted prim hierarchy is held to a conservative depth (< 100) with
+// margin. Depth beyond the limit is handled gracefully (nodes skipped with a warning, see below),
+// never crashed; only very deep hierarchies (rare) are trimmed. If a downstream consumer's safe
+// depth changes, retune here and update the boundary in the FbxAssetTests node-depth-cap tests to
+// match. (Rationale for the specific value lives in the PR/ticket, not in this mirrored source.)
+constexpr int maxUsdPrimDepth = 96;
+
+// The node hierarchy is emitted under a file-named root prim (one level); the deepest node emits a
+// leaf gprim one level below it; and when that node carries non-identity geometric TRS, an extra
+// sub-Xform is inserted between the node and its leaf gprim (see the subNode handling in
+// importFbxNodes), stacking a third level. So the node-recursion depth must bail three levels short
+// of maxUsdPrimDepth to keep every emitted prim within the limit in that worst case.
+constexpr int maxFbxNodeDepth = maxUsdPrimDepth - 3;
+
+// The bone/joint hierarchy does not emit nested USD prims — every joint of a skeleton is encoded as
+// a path on a single UsdSkel Skeleton prim — so the emitted-prim ceiling above does not apply to
+// it. It still recurses during import, though, so it keeps its own guard purely against import-side
+// stack exhaustion on a crafted deep bone chain. This is the importer's own empirically-validated
+// safe import depth, kept independent of maxUsdPrimDepth so tightening the emitted-prim ceiling for
+// downstream stage consumers does not needlessly truncate valid deep skeletons.
+constexpr int maxFbxBoneDepth = 512;
 
 struct ImportedFbxStack
 {
@@ -595,6 +626,14 @@ importFbxMesh(ImportFbxContext& ctx, FbxMesh* fbxMesh, int parent)
         std::vector<std::vector<int>> indexes(controlPointsCount);
         std::vector<std::vector<float>> weights(controlPointsCount);
 
+        // Cap the joint influences retained per control point. Both the influence
+        // count and the control-point indices come from attacker-controlled cluster
+        // data, so bounding it here keeps the per-point vectors below - and the
+        // flattened joints/weights buffers built from them - from growing without
+        // limit, and keeps controlPointsCount * elementSize from overflowing.
+        static constexpr size_t maxInfluencesPerPoint = 1024;
+        bool influencesClamped = false;
+
         // set default link mode
         FbxCluster::ELinkMode linkMode = FbxCluster::ELinkMode::eNormalize;
         int clusterCount = skin->GetClusterCount();
@@ -728,6 +767,11 @@ importFbxMesh(ImportFbxContext& ctx, FbxMesh* fbxMesh, int parent)
                                 indexes.size(),
                                 weights.size());
                         continue;
+                    } else if (indexes[controlPointIndex].size() >= maxInfluencesPerPoint) {
+                        // This control point already has the maximum number of
+                        // influences; drop any further ones instead of letting an
+                        // attacker-controlled count grow the arrays without bound.
+                        influencesClamped = true;
                     } else {
                         double influenceWeight = pointsWeights[k];
                         indexes[controlPointIndex].push_back(jointIndex);
@@ -737,34 +781,73 @@ importFbxMesh(ImportFbxContext& ctx, FbxMesh* fbxMesh, int parent)
             }
         }
 
-        int elementSize =
+        if (influencesClamped) {
+            TF_WARN("Mesh %s has more than %zu joint influences on a single control point; "
+                    "extra influences were dropped.",
+                    mesh.name.c_str(),
+                    maxInfluencesPerPoint);
+        }
+
+        // elementSize is bounded by maxInfluencesPerPoint (enforced during
+        // accumulation above), so each point's influence count is fully retained and
+        // the weight normalization below stays correct. Keep the buffer sizing and
+        // indexing in size_t so controlPointsCount * elementSize cannot overflow for
+        // meshes with a large control-point count.
+        size_t elementSize =
           std::max_element(indexes.begin(),
                            indexes.end(),
-                           [](const std::vector<int> val1, const std::vector<int> val2) -> bool {
+                           [](const std::vector<int>& val1, const std::vector<int>& val2) -> bool {
                                return val1.size() < val2.size();
                            })
             ->size();
 
-        mesh.influenceCount = elementSize;
+        mesh.influenceCount = static_cast<int>(elementSize);
         mesh.isRigid = skin->GetSkinningType() == FbxSkin::EType::eRigid;
-        mesh.joints.resize(controlPointsCount * elementSize);
-        mesh.weights.resize(controlPointsCount * elementSize);
+        const size_t jointArraySize = static_cast<size_t>(controlPointsCount) * elementSize;
+
+        // Enforce an aggregate budget on the flattened joints/weights arrays. The
+        // per-point cap alone still permits controlPointsCount * elementSize to reach
+        // hundreds of millions of entries (gigabyte-scale peak memory) from a small
+        // crafted file, so bound the total here. If a mesh exceeds the budget, skip
+        // its skinning entirely - leaving joints/weights empty is the benign
+        // "no skinning" state (downstream only writes skin primvars when non-empty).
+        static constexpr size_t maxSkinningEntries = 16 * 1024 * 1024;
+        if (jointArraySize > maxSkinningEntries) {
+            TF_WARN("Mesh %s skinning needs %zu influence entries (%d points x %zu influences), "
+                    "exceeding the maximum of %zu; skipping skinning for this mesh.",
+                    mesh.name.c_str(),
+                    jointArraySize,
+                    controlPointsCount,
+                    elementSize,
+                    maxSkinningEntries);
+            // Clear any skinning data a previous deformer on this mesh may have
+            // populated so the mesh is left in a consistent no-skinning state
+            // (non-empty joints with a zero influence count would be written out as
+            // invalid skin primvars downstream).
+            mesh.joints.clear();
+            mesh.weights.clear();
+            mesh.influenceCount = 0;
+            continue;
+        }
+
+        mesh.joints.resize(jointArraySize);
+        mesh.weights.resize(jointArraySize);
         for (int j = 0; j < controlPointsCount; j++) {
             std::vector<int> indexVector = indexes[j];
             std::vector<float> weightsVector = weights[j];
-            int count = indexVector.size();
+            size_t count = indexVector.size();
 
             // Determine the normalization factor for the weights
             double normalizationFactor = 1.0;
             if (FbxCluster::ELinkMode::eNormalize == linkMode) {
                 double sum = 0.0;
-                for (int k = 0; k < count; k++)
+                for (size_t k = 0; k < count; k++)
                     sum += weightsVector[k];
                 normalizationFactor = (sum == 0.0) ? 0.0 : 1.0 / sum;
             }
 
-            for (int k = 0; k < elementSize; k++) {
-                int targetIndex = (j * elementSize) + k;
+            for (size_t k = 0; k < elementSize; k++) {
+                size_t targetIndex = (static_cast<size_t>(j) * elementSize) + k;
                 if (k < count) {
                     mesh.joints[targetIndex] = indexVector[k];
                     mesh.weights[targetIndex] = weightsVector[k] * normalizationFactor;
@@ -905,19 +988,31 @@ importPropFileTexture(ImportFbxContext& ctx,
             }
         }
 
-        double su = texture->GetScaleU();
-        double sv = texture->GetScaleV();
-        if (su != 1.0 || sv != 1.0) {
-            input.uvScale = GfVec2f(su, sv);
-        }
-        double rot = texture->GetRotationW();
-        if (rot != 0.0) {
-            input.uvRotation = rot;
-        }
-        double tu = texture->GetTranslationU();
-        double tv = texture->GetTranslationV();
-        if (tu != 0.0 || tv != 0.0) {
-            input.uvTranslation = GfVec2f(tu, tv);
+        // The FBX SDK doesn't define how a texture's Translation, Rotation and Scaling combine.
+        // Like Maya, apply the rotation to the mesh UV first: tc = T + S(s)·R(a)·uv. UsdTransform2d
+        // scales first, so a non-uniform scale with a rotation converts to the nearest one.
+        const double su = texture->GetScaleU();
+        const double sv = texture->GetScaleV();
+        const double a = GfDegreesToRadians(texture->GetRotationW());
+        const double c = std::cos(a);
+        const double s = std::sin(a);
+        const GfVec2d translation(texture->GetTranslationU(), texture->GetTranslationV());
+        UvTransformDecomposition uvTransform;
+        if (!fitsInFloat(translation[0]) || !fitsInFloat(translation[1]) ||
+            !decomposeUvTransform(GfMatrix2d(su * c, -su * s, sv * s, sv * c), uvTransform)) {
+            TF_WARN(
+              "Ignoring texture transform that can't be represented as a UsdTransform2d on \"%s\"",
+              texture->GetName());
+        } else {
+            if (uvTransform.shearDropped) {
+                TF_DEBUG_MSG(FILE_FORMAT_FBX,
+                             "Dropping UV shear %g of texture \"%s\"\n",
+                             uvTransform.shear,
+                             texture->GetName());
+            }
+            input.uvRotation = uvTransform.rotation;
+            input.uvScale = uvTransform.scale;
+            input.uvTranslation = GfVec2f(translation);
         }
     }
 }
@@ -2423,60 +2518,14 @@ _processUnknownShadingModel(const FbxSurfaceMaterial* fbxMaterial,
     return false;
 }
 
-// Returns a normalized path, using '/' as the separator. Note that if a component of the file path
-// has a '\' on POSIX systems, this would misinterpret that '\' as a directory separator. But
-// given that we don't know what OS the original path came from, this replacement is helpful
-// so that filesystem methods can interpret a Windows filepath on MacOS.
-static std::filesystem::path
-normalizePathFromAnyOS(const std::string& path)
-{
-    std::string normalized = path;
-
-    // Replace all backslashes with forward slashes before using the lexically_normal() method
-    // below. This step is particularly needed on POSIX systems to handle the case when the input
-    // path is coming from Windows and uses backslashes as a delimiter.
-    std::replace(normalized.begin(), normalized.end(), '\\', '/');
-
-    // Remove any . or .. in the path, and fix up cases where we have consecutive separators
-    // and then convert path to string using utf8 representation
-    normalized = convertPathToString(std::filesystem::u8path(path).lexically_normal());
-
-    // Replace all backslashes with forward slashes again, as lexically_normal() will convert
-    // to backslashes on Windows.
-    std::replace(normalized.begin(), normalized.end(), '\\', '/');
-
-    return std::filesystem::u8path(normalized);
-}
-
-// Return whether the path is an absolute path, even if it refers to a path relevant
-// for a different OS than the one we are running on. We cannot use
-// std::filesystem::path::is_absolute() or TfIsRelativePath() here, as these functions only work for
-// file paths valid on the current OS.
-static bool
-isAbsolutePathFromAnyOS(const std::filesystem::path& path)
-{
-    std::string filename = convertPathToString(path);
-
-    // 1. Manually check for POSIX absolute paths (starting with '/')
-    if (!filename.empty() && filename[0] == '/') {
-        return true;
-    }
-
-    // 2. Manually check for Windows absolute paths
-    // - Drive letter followed by either '\' or '/' (e.g., "C:\", "C:/")
-    if (filename.size() > 2 && std::isalpha(filename[0]) && filename[1] == ':' &&
-        (filename[2] == '\\' || filename[2] == '/')) {
-        return true;
-    }
-
-    // 3. Check for UNC paths (starting with "\\" or "//")
-    if (filename.size() > 1 && ((filename[0] == '\\' && filename[1] == '\\') ||
-                                (filename[0] == '/' && filename[1] == '/'))) {
-        return true;
-    }
-
-    return false;
-}
+// The cross-OS path normalization / absolute-path detection helpers this importer used to keep
+// locally now live in fileformatutils/pathUtils.h (normalizePathFromAnyOS /
+// isAbsolutePathFromAnyOS, shared with the obj and gltf importers). They operate on std::string;
+// the fs::path call sites below wrap the result in std::filesystem::u8path. The shared
+// isAbsolutePathFromAnyOS is slightly stricter than the old local copy - it also flags a Windows
+// drive-relative path ("C:foo", no separator after the colon) as absolute, which is the safer
+// classification here (it routes such a path through the exists()/sibling-basename fallback instead
+// of blindly joining it to the parent).
 
 void
 importFbxMaterials(ImportFbxContext& ctx)
@@ -2502,19 +2551,22 @@ importFbxMaterials(ImportFbxContext& ctx)
         std::string baseName;
         std::string absFileName; // Only used when image is not embedded
         if (isEmbedded) {
-            baseName = convertPathToString(normalizePathFromAnyOS(origAbsFileName).filename());
+            baseName = convertPathToString(
+              std::filesystem::u8path(normalizePathFromAnyOS(origAbsFileName)).filename());
         } else {
             // GetRelativeFileName() will use the original OS path delimiters. We must normalize it
             // before adding it to the metadata.
             // Also- despite the name, GetRelativeFileName() may return an absolute path!
-            std::filesystem::path filePathNormalized =
+            const std::string relativeFileNameNormalized =
               normalizePathFromAnyOS(fileTexture->GetRelativeFileName());
+            std::filesystem::path filePathNormalized =
+              std::filesystem::u8path(relativeFileNameNormalized);
 
             // Add the path to the metadata even if the file is not present on disk.
             ctx.usd->importedFileNames.insert(convertPathToString(filePathNormalized));
 
             std::filesystem::path absFilePath;
-            if (isAbsolutePathFromAnyOS(filePathNormalized)) {
+            if (isAbsolutePathFromAnyOS(relativeFileNameNormalized)) {
                 absFilePath = filePathNormalized.make_preferred();
 
                 std::error_code error_code;
@@ -3386,17 +3438,33 @@ importFbxSkeleton(ImportFbxContext& ctx, const ImportedFbxSkeleton& importedSkel
     size_t jointCount = 0;
 
     // clang-format off
-    std::function<void(
-      size_t skeletonIndex, Skeleton& skeleton, FbxNode* fbxNode, const SdfPath& parentPath)>
+    std::function<void(size_t skeletonIndex,
+                       Skeleton& skeleton,
+                       FbxNode* fbxNode,
+                       const SdfPath& parentPath,
+                       int depth)>
       importFbxBone;
     // clang-format on
     importFbxBone = [&](size_t skeletonIndex,
                         Skeleton& skeleton,
                         FbxNode* fbxNode,
-                        const SdfPath& parentPath) {
+                        const SdfPath& parentPath,
+                        int depth) {
         // Make sure it has a skeleton attribute
         if (!isFbxSkeletonNode(fbxNode))
             return;
+
+        // Bound the joint-chain recursion against import-side stack exhaustion. Joints are encoded
+        // as paths on a single Skeleton prim, not as nested USD prims, so the emitted-prim ceiling
+        // (maxUsdPrimDepth) does not apply here — this uses the higher, import-safe maxFbxBoneDepth
+        // so tightening the prim-depth ceiling doesn't needlessly truncate valid deep skeletons.
+        if (depth > maxFbxBoneDepth) {
+            TF_WARN("importFbxBone: joint '%s' exceeds the maximum supported depth of %d. "
+                    "Skipping it and its descendants.",
+                    fbxNode->GetName(),
+                    maxFbxBoneDepth);
+            return;
+        }
 
         size_t jointIndex = jointCount++;
 
@@ -3514,13 +3582,13 @@ importFbxSkeleton(ImportFbxContext& ctx, const ImportedFbxSkeleton& importedSkel
                   "Child node at index %d is null for node '%s'. Skipping.", i, fbxNode->GetName());
                 continue;
             }
-            importFbxBone(skeletonIndex, skeleton, childNode, jointPath);
+            importFbxBone(skeletonIndex, skeleton, childNode, jointPath, depth + 1);
         }
     };
 
     // There may be multiple root joints so add each root to skeleton
     for (auto skel : importedSkeleton.fbxSkeletons) {
-        importFbxBone(skeletonIndex, skeleton, skel->GetNode(), SdfPath());
+        importFbxBone(skeletonIndex, skeleton, skel->GetNode(), SdfPath(), 1);
     }
 
     // Populate skeleton.animatedJoints.
@@ -3717,8 +3785,18 @@ isSkinnedMesh(const FbxMesh* fbxMesh)
 }
 
 void
-importFbxNodes(ImportFbxContext& ctx, FbxNode* fbxNode, int parent)
+importFbxNodes(ImportFbxContext& ctx, FbxNode* fbxNode, int parent, int depth)
 {
+    // Bound the emitted prim depth (see maxFbxNodeDepth). Skipping the node and its descendants
+    // leaves a valid, in-bounds stage rather than a partially-constructed one.
+    if (depth > maxFbxNodeDepth) {
+        TF_WARN("importFbxNodes: node '%s' exceeds the maximum supported node depth of %d. "
+                "Skipping it and its descendants.",
+                fbxNode->GetName(),
+                maxFbxNodeDepth);
+        return;
+    }
+
     auto [nodeIndex, node] = ctx.usd->addNode(parent);
     node.name = fbxNode->GetName();
 
@@ -3831,7 +3909,7 @@ importFbxNodes(ImportFbxContext& ctx, FbxNode* fbxNode, int parent)
               "Child node at index %d is null for node '%s'. Skipping.", i, fbxNode->GetName());
             continue;
         }
-        importFbxNodes(ctx, childNode, nodeIndex);
+        importFbxNodes(ctx, childNode, nodeIndex, depth + 1);
     }
 }
 
@@ -3853,7 +3931,9 @@ importFbxNodeHierarchy(ImportFbxContext& ctx)
               "Child node at index %d is null for node '%s'. Skipping.", i, fbxNode->GetName());
             continue;
         }
-        importFbxNodes(ctx, childNode, -1);
+        // Children of the FBX root are the first level of the imported node hierarchy (depth 1);
+        // the FBX root node itself is skipped (see above), so it does not occupy a depth level.
+        importFbxNodes(ctx, childNode, -1, 1);
     }
 }
 

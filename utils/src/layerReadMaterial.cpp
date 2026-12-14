@@ -344,14 +344,22 @@ handlePlace2dVector2(InputContext& ctx, const UsdShadeOutput& shaderOutput)
 {
     UsdShadeShader shader(shaderOutput.GetPrim());
 
-    getShaderInputValue(shader, AdobeTokens->rotate, ctx.input.uvRotation);
+    // place2d rotates clockwise and subtracts its offset, while Input follows UsdTransform2d
+    // (counter-clockwise rotation, added translation), so both values are negated.
+    float rotate = 0.0f;
+    if (getShaderInputValue(shader, AdobeTokens->rotate, rotate)) {
+        ctx.input.uvRotation = -rotate;
+    }
     GfVec2f scale(1.0f);
     getShaderInputValue(shader, AdobeTokens->scale, scale);
     // For the place2d node, the scale is not a multiplier, but the overall scale and so we need to
     // invert the value
     ctx.input.uvScale[0] = scale[0] != 0.0f ? 1.0f / scale[0] : 0.0f;
     ctx.input.uvScale[1] = scale[1] != 0.0f ? 1.0f / scale[1] : 0.0f;
-    getShaderInputValue(shader, AdobeTokens->offset, ctx.input.uvTranslation);
+    GfVec2f offset(0.0f);
+    if (getShaderInputValue(shader, AdobeTokens->offset, offset)) {
+        ctx.input.uvTranslation = -offset;
+    }
 
     return followConnectedInput(ctx, shader, AdobeTokens->texcoord);
 }
@@ -389,54 +397,56 @@ handleImage(InputContext& ctx, const UsdShadeOutput& shaderOutput)
         // handler for that node will set input.channel to the appropriate value
     }
 
-    if (shaderId == MtlXTokens->ND_UsdUVTexture_23) {
-        GfVec4f defaultValue;
-        if (getShaderInputValue(shader, AdobeTokens->fallback, defaultValue)) {
-            if (ctx.input.channel == AdobeTokens->r) {
-                ctx.input.value = defaultValue[0];
-            } else if (ctx.input.channel == AdobeTokens->g) {
-                ctx.input.value = defaultValue[1];
-            } else if (ctx.input.channel == AdobeTokens->b) {
-                ctx.input.value = defaultValue[2];
-            } else if (ctx.input.channel == AdobeTokens->a) {
-                ctx.input.value = defaultValue[3];
-            } else if (ctx.input.channel == AdobeTokens->rgb) {
-                ctx.input.value = GfVec3f(defaultValue[0], defaultValue[1], defaultValue[2]);
-            } else {
-                TF_WARN("ND_UsdUVTexture_23 node at %s has a default value, but the channel is not "
-                        "valid: '%s' (input %s)",
-                        shader.GetPath().GetText(),
-                        ctx.input.channel.GetText(),
-                        ctx.surfaceInputName.GetText());
+    // A reader's fallback/default is only a constant when no texture resolved. With a texture,
+    // input.value is reserved for the constant on the surface input, which consumers apply
+    // alongside the texture.
+    if (ctx.input.image < 0) {
+        if (shaderId == MtlXTokens->ND_UsdUVTexture_23) {
+            GfVec4f defaultValue;
+            if (getShaderInputValue(shader, AdobeTokens->fallback, defaultValue)) {
+                if (ctx.input.channel == AdobeTokens->r) {
+                    ctx.input.value = defaultValue[0];
+                } else if (ctx.input.channel == AdobeTokens->g) {
+                    ctx.input.value = defaultValue[1];
+                } else if (ctx.input.channel == AdobeTokens->b) {
+                    ctx.input.value = defaultValue[2];
+                } else if (ctx.input.channel == AdobeTokens->a) {
+                    ctx.input.value = defaultValue[3];
+                } else if (ctx.input.channel == AdobeTokens->rgb) {
+                    ctx.input.value = GfVec3f(defaultValue[0], defaultValue[1], defaultValue[2]);
+                } else {
+                    TF_WARN("ND_UsdUVTexture_23 node at %s has a default value, but the channel "
+                            "is not valid: '%s' (input %s)",
+                            shader.GetPath().GetText(),
+                            ctx.input.channel.GetText(),
+                            ctx.surfaceInputName.GetText());
+                }
             }
-        }
-    } else if (shaderId == MtlXTokens->ND_image_color3 ||
-               shaderId == MtlXTokens->ND_image_vector3) {
-        GfVec3f defaultValue;
-        if (getShaderInputValue(shader, AdobeTokens->defaultValue, defaultValue)) {
-            ctx.input.value = defaultValue;
-        }
-    } else if (shaderId == MtlXTokens->ND_image_vector4) {
-        GfVec4f defaultValue;
-        if (getShaderInputValue(shader, AdobeTokens->defaultValue, defaultValue)) {
-            // The ND_image_vector4 node is used to read a texture as RGBA and then extract a single
-            // channel. So the default value has to extract the same thing.
-            // Note, that the channel should have been set by the handleSeparate4Vector4()
-            // function.
-            if (ctx.input.channel == AdobeTokens->r) {
-                ctx.input.value = defaultValue[0];
-            } else if (ctx.input.channel == AdobeTokens->g) {
-                ctx.input.value = defaultValue[1];
-            } else if (ctx.input.channel == AdobeTokens->b) {
-                ctx.input.value = defaultValue[2];
-            } else if (ctx.input.channel == AdobeTokens->a) {
-                ctx.input.value = defaultValue[3];
-            } else {
-                TF_WARN("ND_image_vector4 node at %s has a default value, but the channel is not "
-                        "valid: '%s' (input %s)",
-                        shader.GetPath().GetText(),
-                        ctx.input.channel.GetText(),
-                        ctx.surfaceInputName.GetText());
+        } else if (shaderId == MtlXTokens->ND_image_color3 ||
+                   shaderId == MtlXTokens->ND_image_vector3) {
+            GfVec3f defaultValue;
+            if (getShaderInputValue(shader, AdobeTokens->defaultValue, defaultValue)) {
+                ctx.input.value = defaultValue;
+            }
+        } else if (shaderId == MtlXTokens->ND_image_vector4) {
+            GfVec4f defaultValue;
+            if (getShaderInputValue(shader, AdobeTokens->defaultValue, defaultValue)) {
+                // The default has to extract the same channel that handleSeparate4Vector4() set.
+                if (ctx.input.channel == AdobeTokens->r) {
+                    ctx.input.value = defaultValue[0];
+                } else if (ctx.input.channel == AdobeTokens->g) {
+                    ctx.input.value = defaultValue[1];
+                } else if (ctx.input.channel == AdobeTokens->b) {
+                    ctx.input.value = defaultValue[2];
+                } else if (ctx.input.channel == AdobeTokens->a) {
+                    ctx.input.value = defaultValue[3];
+                } else {
+                    TF_WARN("ND_image_vector4 node at %s has a default value, but the channel is "
+                            "not valid: '%s' (input %s)",
+                            shader.GetPath().GetText(),
+                            ctx.input.channel.GetText(),
+                            ctx.surfaceInputName.GetText());
+                }
             }
         }
     }

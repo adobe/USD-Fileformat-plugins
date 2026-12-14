@@ -76,6 +76,8 @@ target_link_libraries(${TARGET_NAME}
     PUBLIC
         arch
         tf
+    PRIVATE
+        usdSerialization
 )
 
 if(UNIX AND NOT APPLE)

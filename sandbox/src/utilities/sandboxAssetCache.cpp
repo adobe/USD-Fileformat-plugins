@@ -19,8 +19,6 @@ namespace adobe::usd::sandbox {
 
 PXR_NAMESPACE_USING_DIRECTIVE;
 
-namespace {
-
 // Normalize a cache key so producer and consumer agree regardless of how their respective
 // resolvers spelled the path. On Windows the import side stores keys with backslashes from
 // the SdfLayer's authored asset paths (`C:\…\file.gltf[image.png]`), while the export side
@@ -35,8 +33,6 @@ canonicalKey(const std::string& path)
         return TfNormPath(path);
     }
     return ArJoinPackageRelativePath(TfNormPath(outer), inner);
-}
-
 }
 
 SandboxAssetCache&

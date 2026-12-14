@@ -236,7 +236,7 @@ TEST(HostProtocolStateTests, CreateSharedMemoryRejectedInInitializedState)
 {
     HostProtocol host;
     pxr::TfErrorMark mark;
-    EXPECT_FALSE(host.CreateSharedMemory("/UsdSHM_test", 4096));
+    EXPECT_FALSE(host.CreateSharedMemory(4096));
     EXPECT_FALSE(mark.IsClean()) << "expected a coding error to be posted";
     EXPECT_EQ(host.GetState(), HostState::Initialized);
     mark.Clear();

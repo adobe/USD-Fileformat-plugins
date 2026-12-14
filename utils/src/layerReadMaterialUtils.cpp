@@ -225,34 +225,41 @@ readImage(ReadLayerContext& ctx, const SdfAssetPath& assetPath)
     }
 
     auto [imageIndex, image] = ctx.usd->addImage();
-    if (extension == "sbsarimage") {
-        // SBSAR images are a special cases where the data is stored raw and must be transcoded to a
-        // different image in memory
-        extension = getSbsarImageExtension(resolvedAssetPath);
-        if (!extension.empty()) {
-            // Build a proper filename with the transcoded extension (e.g.
-            // "material_roughness.png"). image.uri has not been assigned yet at this point, so it
-            // cannot be used as the filename.
-            std::string transcodedFilename = name + "." + extension;
-            transcodeImageAssetToMemory(resolvedAssetPath, transcodedFilename, image.image);
-            // Update filePath so that image.uri uses the transcoded extension, not ".sbsarimage"
-            filePath = transcodedFilename;
-        } else {
-            TF_WARN("Could not determine transcoded extension for sbsarimage: %s",
-                    resolvedAssetPath.c_str());
-        }
-    } else {
-        auto asset = ArGetResolver().OpenAsset(ArResolvedPath(resolvedAssetPath));
-        if (asset) {
-            image.image.resize(asset->GetSize());
-            memcpy(image.image.data(), asset->GetBuffer().get(), asset->GetSize());
-        } else {
+
+    auto asset = ArGetResolver().OpenAsset(ArResolvedPath(resolvedAssetPath));
+    if (!asset || asset->GetSize() == 0) {
+        // Fail silently; we emit our own warning below, gated on warnAboutMissingAssets.
+        HioImageSharedPtr hioImage =
+          openProceduralImageForReading(resolvedAssetPath, /*warnOnFailure=*/false);
+
+        if (!hioImage) {
+            // Image is likely missing byte data, and could not be opened as a procedural asset
             if (ctx.warnAboutMissingAssets) {
-                TF_WARN("%s: Unable to open asset: %s\n",
+                TF_WARN("%s: Asset has no image data and cannot be opened: %s\n",
                         ctx.debugTag.c_str(),
                         resolvedAssetPath.c_str());
             }
+        } else {
+            // Procedural assets (such as SBSAR assets) are special cases where the data is stored
+            // raw and must be transcoded to a different image in memory
+            extension = getTranscodedImageExtension(hioImage);
+            if (!extension.empty()) {
+                // Build a proper filename with the transcoded extension (e.g.
+                // "material_roughness.png"). image.uri has not been assigned yet at this point, so
+                // it cannot be used as the filename.
+                std::string transcodedFilename = name + "." + extension;
+                transcodeImageAssetToMemory(hioImage, transcodedFilename, image.image);
+                // Update filePath so that image.uri uses the transcoded extension, not
+                // the prior extension (such as ".sbsarimage")
+                filePath = transcodedFilename;
+            } else {
+                TF_WARN("Could not determine transcoded extension for procedural image: %s",
+                        resolvedAssetPath.c_str());
+            }
         }
+    } else {
+        image.image.resize(asset->GetSize());
+        memcpy(image.image.data(), asset->GetBuffer().get(), asset->GetSize());
     }
 
     image.name = name;

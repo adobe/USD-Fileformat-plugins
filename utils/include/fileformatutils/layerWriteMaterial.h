@@ -29,4 +29,12 @@ writeAsmMaterial(WriteSdfContext& ctx,
                  const OpenPbrMaterial& material,
                  MaterialInputs& materialInputs);
 
+/// Writes an AdobeStandardMaterial 4.0 network straight from a Material, value for value,
+/// including the ASM-only inputs that have no OpenPBR counterpart.
+USDFFUTILS_API void
+writeAsmMaterial(WriteSdfContext& ctx,
+                 const PXR_NS::SdfPath& materialPath,
+                 const Material& material,
+                 MaterialInputs& materialInputs);
+
 }

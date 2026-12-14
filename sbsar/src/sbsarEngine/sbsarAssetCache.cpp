@@ -11,15 +11,16 @@ governing permissions and limitations under the License.
 */
 #include <sbsarEngine/sbsarAssetCache.h>
 
-#include <assetResolver/sbsarImage.h>
 #include <config/sbsarConfig.h>
 #include <pxr/base/tf/diagnosticLite.h>
 #include <sbsarDebug.h>
+#include <sbsarEngine/engineBackend.h>
 #include <sbsarEngine/sbsarPackageCache.h>
 #include <sbsarEngine/sbsarRenderThread.h>
 #include <usdGeneration/usdGenerationHelpers.h>
 
 #include <chrono>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -28,11 +29,19 @@ namespace adobe::usd::sbsar {
 
 namespace {
 
-uint32_t
+std::size_t
 _computePixelBufferSize(const SubstanceTexture& texture)
 {
-    size_t bytePerPixel = SbsarImage::getBytePerPixel(texture.pixelFormat);
-    return texture.level0Height * texture.level0Width * bytePerPixel;
+    const std::size_t bytePerPixel = getEngineBackend().bytesPerPixel(texture);
+    const std::size_t width = texture.level0Width;
+    const std::size_t height = texture.level0Height;
+    const std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+    if (bytePerPixel == 0 || (width != 0 && height > maxSize / width) ||
+        (width * height != 0 && bytePerPixel > maxSize / (width * height))) {
+        TF_RUNTIME_ERROR("AssetCache: Render result size overflow");
+        return maxSize;
+    }
+    return width * height * bytePerPixel;
 }
 
 std::string
@@ -94,7 +103,11 @@ RenderResultCache::computeSize()
         if (!asset.second) {
             continue;
         }
-        m_size += _computePixelBufferSize(asset.second->getTexture());
+        const std::size_t assetSize = _computePixelBufferSize(asset.second->getTexture());
+        if (assetSize > std::numeric_limits<std::size_t>::max() - m_size)
+            m_size = std::numeric_limits<std::size_t>::max();
+        else
+            m_size += assetSize;
     }
 }
 
@@ -152,14 +165,18 @@ AssetCache::addRenderResult(const adobe::usd::sbsar::ParsePathResult& pathResult
     // Before adding a new entry, check the cache size and clean the cache if necessary to ensure
     // there is enough space
     if (getSbsarConfig()->getAssetCacheSize() > 0 &&
-        (m_size + renderResult.getSize() > getSbsarConfig()->getAssetCacheSize()))
+        (renderResult.getSize() > std::numeric_limits<std::size_t>::max() - m_size ||
+         m_size + renderResult.getSize() > getSbsarConfig()->getAssetCacheSize()))
         cleanCache();
     renderResult.updateLastAccessTime();
     std::size_t assetCount = renderResult.getAssetCount();
     std::string hash = computeKey(pathResult);
     auto [it, isInserted] = m_assets.insert_or_assign(hash, std::move(renderResult));
     if (isInserted) {
-        m_size += it->second.getSize();
+        if (it->second.getSize() > std::numeric_limits<std::size_t>::max() - m_size)
+            m_size = std::numeric_limits<std::size_t>::max();
+        else
+            m_size += it->second.getSize();
         getCacheStats().assetCreated += assetCount;
     } else {
         TF_RUNTIME_ERROR("AssetCache: Should never happen");

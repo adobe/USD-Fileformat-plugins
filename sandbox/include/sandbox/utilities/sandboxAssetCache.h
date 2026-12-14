@@ -23,6 +23,17 @@ governing permissions and limitations under the License.
 namespace adobe::usd::sandbox {
 
 /**
+ * Normalize a cache key so the producer (import) and consumer (export) sides agree regardless of
+ * how their respective resolvers spelled the path. On Windows the import side stores keys with
+ * backslashes from the SdfLayer's authored asset paths (`C:\…\file.gltf[image.png]`), while the
+ * export side looks them up with USD-normalized forward slashes (`C:/…/file.gltf[image.png]`).
+ * Splitting off any package-relative inner path first ensures only the outer (filesystem) portion
+ * is normalized. Exposed for unit testing; production callers go through the cache methods below.
+ */
+USDSANDBOX_API std::string
+canonicalKey(const std::string& path);
+
+/**
  * Singleton class for storing texture assets that have been converted in a sandbox. Those assets
  * will be passed through shared memory from a sandboxed process. By the time the asset resolver
  * will likely need to access them, the shared memory will have been destroyed. This class

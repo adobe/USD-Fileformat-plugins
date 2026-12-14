@@ -19,7 +19,9 @@ governing permissions and limitations under the License.
 #include <pxr/usd/pcp/dynamicFileFormatContext.h>
 #include <pxr/usd/sdf/fileFormat.h>
 
+#include <cmath>
 #include <filesystem>
+#include <limits>
 
 #if PXR_VERSION >= 2508
 #include <pxr/usd/sdf/usdaFileFormat.h>
@@ -371,6 +373,13 @@ namespace adobe::usd {
 USDFFUTILS_API extern const double pi;
 USDFFUTILS_API extern const double deg2rad;
 USDFFUTILS_API extern const double rad2deg;
+
+// Whether a value is finite and within float range, so narrowing it to float keeps it finite.
+inline bool
+fitsInFloat(double v)
+{
+    return std::isfinite(v) && std::abs(v) <= std::numeric_limits<float>::max();
+}
 
 void USDFFUTILS_API
 argComposeString(const PXR_NS::PcpDynamicFileFormatContext& context,

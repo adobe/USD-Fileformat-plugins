@@ -2,6 +2,7 @@
     "Plugins": [
         {
             "Info": {
+                "SdfMetadata": @PLUG_INFO_SANDBOXED_SDFMETADATA@,
                 "Types": {
                     "UsdSandboxProxyFileFormat": {
                         "bases": ["SdfFileFormat"],

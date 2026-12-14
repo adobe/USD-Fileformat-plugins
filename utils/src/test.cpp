@@ -11,14 +11,19 @@ governing permissions and limitations under the License.
 */
 #include <fileformatutils/test.h>
 
+#include <fileformatutils/images.h>
+
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <pxr/base/arch/fileSystem.h>
+#include <pxr/base/gf/math.h>
+#include <pxr/base/gf/vec2d.h>
 #include <pxr/base/tf/fileUtils.h>
 #include <pxr/base/tf/pathUtils.h>
 #include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/tokens.h>
@@ -29,7 +34,9 @@ governing permissions and limitations under the License.
 #include <pxr/usd/usdLux/shapingAPI.h>
 #include <pxr/usd/usdLux/sphereLight.h>
 #include <pxr/usd/usdShade/material.h>
+#include <pxr/usd/usdShade/shader.h>
 
+#include <cmath>
 #include <type_traits>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -1025,8 +1032,8 @@ assertMaterial(PXR_NS::UsdStageRefPtr stage, const std::string& path, const Mate
                                   "Shader at path " + textureShaderPath.GetString() +
                                     " is not a UsdUVTexture");
                     // TODO:: All that two commented lines do is check to see if the file is
-                    // relative to the test executable. What if it isn't, such as within an
-                    // alternate test workflow?
+                    // relative to the test executable. What if it isn't such as within the
+                    // test workflow?
 
                     // const std::string assetPath = TfNormPath(currentDir + "/" + data.file);
                     // ASSERT_CHECK(assertInputPath(textureShader, "file", assetPath));
@@ -1278,4 +1285,143 @@ openAssetStage(const std::string& path, const std::string& formatArgs)
     EXPECT_TRUE(std::filesystem::exists(std::filesystem::u8path(path)))
       << "File not found on disk: " << path;
     return PXR_NS::UsdStage::Open(path + ":SDF_FORMAT_ARGS:" + formatArgs);
+}
+
+namespace {
+GfVec2d
+rotateCounterClockwise(const GfVec2d& v, double degrees)
+{
+    const double r = GfDegreesToRadians(degrees);
+    const double c = std::cos(r);
+    const double s = std::sin(r);
+    return GfVec2d(c * v[0] - s * v[1], s * v[0] + c * v[1]);
+}
+
+// The MaterialX place2d mapping with the default operationorder and pivot:
+// tc = rotate2d(uv / scale, rotate) - offset, where rotate2d turns clockwise in degrees.
+GfVec2f
+evalPlace2d(const GfVec2f& uv, const GfVec2f& scale, float rotate, const GfVec2f& offset)
+{
+    const GfVec2d scaled(uv[0] / double(scale[0]), uv[1] / double(scale[1]));
+    return GfVec2f(rotateCounterClockwise(scaled, -rotate) - GfVec2d(offset));
+}
+
+template<typename T>
+T
+authoredInputOr(const UsdShadeShader& shader, const char* name, const T& fallback)
+{
+    T value = fallback;
+    if (UsdShadeInput input = shader.GetInput(TfToken(name))) {
+        input.Get(&value);
+    }
+    return value;
+}
+}
+
+GfVec2f
+evalUsdTransform2d(const GfVec2f& uv,
+                   float rotation,
+                   const GfVec2f& scale,
+                   const GfVec2f& translation)
+{
+    const GfVec2d scaled(uv[0] * double(scale[0]), uv[1] * double(scale[1]));
+    return GfVec2f(rotateCounterClockwise(scaled, rotation) + GfVec2d(translation));
+}
+
+std::optional<GfVec2f>
+evalUvTransformShader(const UsdPrim& prim, const GfVec2f& uv)
+{
+    UsdShadeShader shader(prim);
+    TfToken id;
+    if (!shader || !shader.GetShaderId(&id)) {
+        return std::nullopt;
+    }
+    if (id == TfToken("UsdTransform2d")) {
+        return evalUsdTransform2d(uv,
+                                  authoredInputOr(shader, "rotation", 0.0f),
+                                  authoredInputOr(shader, "scale", GfVec2f(1.0f)),
+                                  authoredInputOr(shader, "translation", GfVec2f(0.0f)));
+    }
+    if (id == TfToken("ND_place2d_vector2")) {
+        if (authoredInputOr(shader, "operationorder", 0) != 0 ||
+            authoredInputOr(shader, "pivot", GfVec2f(0.0f)) != GfVec2f(0.0f)) {
+            return std::nullopt;
+        }
+        return evalPlace2d(uv,
+                           authoredInputOr(shader, "scale", GfVec2f(1.0f)),
+                           authoredInputOr(shader, "rotate", 0.0f),
+                           authoredInputOr(shader, "offset", GfVec2f(0.0f)));
+    }
+    return std::nullopt;
+}
+
+::testing::AssertionResult
+assertSameUvMapping(const UvMapping& expected, const UvMapping& actual, float tolerance)
+{
+    const GfVec2f samples[] = { { 0.0f, 0.0f }, { 1.0f, 0.0f },   { 1.0f, 1.0f }, { 0.0f, 1.0f },
+                                { 0.5f, 0.5f }, { 0.25f, 0.75f }, { 0.8f, 0.3f }, { -0.4f, 1.6f } };
+    for (const GfVec2f& uv : samples) {
+        const GfVec2f e = expected(uv);
+        const GfVec2f a = actual(uv);
+        if (!std::isfinite(e[0]) || !std::isfinite(e[1]) || !std::isfinite(a[0]) ||
+            !std::isfinite(a[1]) || std::abs(e[0] - a[0]) > tolerance ||
+            std::abs(e[1] - a[1]) > tolerance) {
+            return ::testing::AssertionFailure()
+                   << "uv (" << uv[0] << ", " << uv[1] << ") maps to (" << a[0] << ", " << a[1]
+                   << "), expected (" << e[0] << ", " << e[1] << ")";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult
+assertUvTransformNodesMatch(const UsdPrim& root, const UvMapping& expected)
+{
+    int nodes = 0;
+    for (const UsdPrim& prim : UsdPrimRange(root)) {
+        if (!evalUvTransformShader(prim, GfVec2f(0.0f))) {
+            continue;
+        }
+        ++nodes;
+        ::testing::AssertionResult result = assertSameUvMapping(
+          expected, [&](const GfVec2f& uv) { return *evalUvTransformShader(prim, uv); });
+        if (!result) {
+            return result << " at " << prim.GetPath();
+        }
+    }
+    if (nodes == 0) {
+        return ::testing::AssertionFailure() << "no UV transform node below " << root.GetPath();
+    }
+    return ::testing::AssertionSuccess();
+}
+
+const adobe::usd::Input*
+findTexturedBaseColor(const adobe::usd::UsdData& data)
+{
+    for (const auto& m : data.openPbrMaterials) {
+        if (m.base_color.image >= 0) {
+            return &m.base_color;
+        }
+    }
+    for (const auto& m : data.materials) {
+        if (m.diffuseColor.image >= 0) {
+            return &m.diffuseColor;
+        }
+    }
+    return nullptr;
+}
+
+void
+writeSolidPng(const std::filesystem::path& path, int width, int height, const GfVec4f& color)
+{
+    adobe::usd::Image image;
+    ASSERT_TRUE(image.allocate(width, height, 4));
+    image.set(color[0], color[1], color[2], color[3]);
+    adobe::usd::ImageAsset asset;
+    asset.format = adobe::usd::ImageFormatPng;
+    ASSERT_TRUE(image.write(asset));
+    std::ofstream file(path, std::ios::binary);
+    ASSERT_TRUE(file.is_open()) << "failed to open for write: " << path.string();
+    file.write(reinterpret_cast<const char*>(asset.image.data()),
+               static_cast<std::streamsize>(asset.image.size()));
 }

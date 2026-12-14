@@ -49,7 +49,11 @@ namespace adobe::usd {
 TF_DEFINE_PRIVATE_TOKENS(_tokens,
     // Xform ops
     ((xformOpTranslate, "xformOp:translate"))
+    ((xformOpTranslatePivot, "xformOp:translate:pivot"))
+    ((xformOpInvertTranslatePivot, "!invert!xformOp:translate:pivot"))
     ((xformOpOrient, "xformOp:orient"))
+    ((xformOpRotateXYZ, "xformOp:rotateXYZ"))
+    ((xformOpTransformShear, "xformOp:transform:shear"))
     ((xformOpScale, "xformOp:scale"))
     ((xformOpTransform, "xformOp:transform"))
     // Skeletal animation
@@ -439,7 +443,7 @@ _writeXformAttributes(SdfAbstractData* sdfData, const SdfPath& primPath, const N
     }
 
     VtArray<TfToken> xformOpOrder;
-    xformOpOrder.reserve(3);
+    xformOpOrder.reserve(7);
     bool hasTranslation = node.translation != GfVec3d(0);
     if (hasTranslation || nodeAnimation.translations.times.size()) {
         SdfPath p = createAttributeSpec(
@@ -452,8 +456,27 @@ _writeXformAttributes(SdfAbstractData* sdfData, const SdfPath& primPath, const N
         // XXX currently the translations is stored as GfVec3f, but needs to be authored as GfVec3d
         _writeTimeSamples<GfVec3f, GfVec3d>(sdfData, p, nodeAnimation.translations);
     }
+    if (node.pivot) {
+        SdfPath p = createAttributeSpec(
+          sdfData, primPath, _tokens->xformOpTranslatePivot, SdfValueTypeNames->Float3);
+        setAttributeDefaultValue(sdfData, p, *node.pivot, SdfValueTypeNames->Float3);
+        xformOpOrder.push_back(_tokens->xformOpTranslatePivot);
+    }
     bool hasRotation = node.rotation != GfQuatf(0);
-    if (hasRotation || nodeAnimation.rotations.times.size()) {
+    bool hasRotationAnimation = !nodeAnimation.rotations.times.empty();
+    bool useRotationXYZ = node.rotationXYZ.has_value();
+    if (useRotationXYZ && (hasRotation || hasRotationAnimation)) {
+        TF_CODING_ERROR("Node '%s' sets both rotationXYZ and an orient rotation; ignoring "
+                        "rotationXYZ",
+                        node.name.c_str());
+        useRotationXYZ = false;
+    }
+    if (useRotationXYZ) {
+        SdfPath p = createAttributeSpec(
+          sdfData, primPath, _tokens->xformOpRotateXYZ, SdfValueTypeNames->Float3);
+        setAttributeDefaultValue(sdfData, p, *node.rotationXYZ, SdfValueTypeNames->Float3);
+        xformOpOrder.push_back(_tokens->xformOpRotateXYZ);
+    } else if (hasRotation || hasRotationAnimation) {
         SdfPath p =
           createAttributeSpec(sdfData, primPath, _tokens->xformOpOrient, SdfValueTypeNames->Quatf);
         xformOpOrder.push_back(_tokens->xformOpOrient);
@@ -462,6 +485,16 @@ _writeXformAttributes(SdfAbstractData* sdfData, const SdfPath& primPath, const N
             setAttributeDefaultValue(sdfData, p, node.rotation, SdfValueTypeNames->Quatf);
         }
         _writeTimeSamples(sdfData, p, nodeAnimation.rotations);
+    }
+    if (node.shear) {
+        SdfPath p = createAttributeSpec(
+          sdfData, primPath, _tokens->xformOpTransformShear, SdfValueTypeNames->Matrix4d);
+        GfMatrix4d shear(1.0);
+        shear[1][0] = (*node.shear)[0];
+        shear[2][0] = (*node.shear)[1];
+        shear[2][1] = (*node.shear)[2];
+        setAttributeDefaultValue(sdfData, p, shear, SdfValueTypeNames->Matrix4d);
+        xformOpOrder.push_back(_tokens->xformOpTransformShear);
     }
     bool hasScale = node.scale != GfVec3f(1);
     if (hasScale || nodeAnimation.scales.times.size()) {
@@ -480,6 +513,9 @@ _writeXformAttributes(SdfAbstractData* sdfData, const SdfPath& primPath, const N
         setAttributeDefaultValue(sdfData, p, node.transform, SdfValueTypeNames->Matrix4d);
         xformOpOrder.push_back(_tokens->xformOpTransform);
     }
+    if (node.pivot) {
+        xformOpOrder.push_back(_tokens->xformOpInvertTranslatePivot);
+    }
 
     if (!xformOpOrder.empty()) {
         SdfPath p = createAttributeSpec(sdfData,
@@ -488,6 +524,44 @@ _writeXformAttributes(SdfAbstractData* sdfData, const SdfPath& primPath, const N
                                         SdfValueTypeNames->TokenArray,
                                         SdfVariabilityUniform);
         setAttributeDefaultValue(sdfData, p, xformOpOrder, SdfValueTypeNames->TokenArray);
+    }
+}
+
+// Authors customAttributes as custom attributes on a node or material prim. Call this after
+// everything else has been authored on the prim, so that a name the writer already used is skipped
+// instead of silently replacing a schema attribute.
+void
+_writeCustomAttributes(SdfAbstractData* sdfData,
+                       const SdfPath& primPath,
+                       const std::map<std::string, CustomAttribute>& customAttributes)
+{
+    for (const auto& [name, attr] : customAttributes) {
+        if (!SdfPath::IsValidNamespacedIdentifier(name)) {
+            TF_WARN("Skipping custom attribute with invalid name '%s' on '%s'",
+                    name.c_str(),
+                    primPath.GetText());
+            continue;
+        }
+        if (!attr.typeName || attr.value.GetType() != attr.typeName.GetType()) {
+            TF_CODING_ERROR("Skipping custom attribute '%s' on '%s': value of type '%s' does not "
+                            "match type name '%s'",
+                            name.c_str(),
+                            primPath.GetText(),
+                            attr.value.GetTypeName().c_str(),
+                            attr.typeName.GetAsToken().GetText());
+            continue;
+        }
+        const TfToken attrName(name);
+        if (sdfData->HasSpec(primPath.AppendProperty(attrName))) {
+            TF_WARN("Skipping custom attribute '%s' on '%s': the prim already has that attribute",
+                    name.c_str(),
+                    primPath.GetText());
+            continue;
+        }
+        SdfPath p =
+          createAttributeSpec(sdfData, primPath, attrName, attr.typeName, attr.variability);
+        setAttributeMetadata(sdfData, p, SdfFieldKeys->Custom, VtValue(true));
+        setAttributeDefaultValue(sdfData, p, attr.value, attr.typeName);
     }
 }
 
@@ -672,12 +746,18 @@ _writeMesh(SdfAbstractData* sdfData,
            const SdfPathVector& materialMap,
            const Mesh& mesh,
            const std::string& meshName,
-           const SdfPath& skeletonPath = SdfPath::EmptyPath())
+           const SdfPath& skeletonPath = SdfPath::EmptyPath(),
+           const SdfPath& existingPrimPath = SdfPath::EmptyPath())
 {
-    SdfPath primPath = createPrimSpec(sdfData, parentPath, TfToken(meshName), UsdGeomTokens->Mesh);
+    SdfPath primPath = existingPrimPath;
+    if (primPath.IsEmpty()) {
+        primPath = createPrimSpec(sdfData, parentPath, TfToken(meshName), UsdGeomTokens->Mesh);
+    } else {
+        setPrimMetadata(sdfData, primPath, SdfFieldKeys->TypeName, VtValue(UsdGeomTokens->Mesh));
+    }
     TF_DEBUG_MSG(FILE_FORMAT_UTIL, "write mesh: path=%s\n", primPath.GetString().c_str());
 
-    if (!mesh.displayName.empty()) {
+    if (existingPrimPath.IsEmpty() && !mesh.displayName.empty()) {
         setPrimMetadata(sdfData, primPath, SdfFieldKeys->DisplayName, VtValue(mesh.displayName));
     }
 
@@ -1062,6 +1142,30 @@ _writeNode(WriteSdfContext& ctx, const SdfPath& primPath, const Node& node)
         writeCustomProperties(ctx.sdfData, primPath, node.customProperties);
     }
 
+    if (node.collapseLeafTransformMesh && node.staticMeshes.size() == 1 && node.children.empty() &&
+        node.camera < 0 && node.light < 0 && node.ngp < 0 && node.curves.empty() &&
+        node.nurbs.empty() && node.skinnedMeshes.empty()) {
+        const int meshIndex = node.staticMeshes.front();
+        if (meshIndex < 0 || static_cast<size_t>(meshIndex) >= ctx.usdData->meshes.size()) {
+            TF_WARN(
+              "Cannot collapse node '%s': invalid mesh index %d", node.name.c_str(), meshIndex);
+            return false;
+        }
+        const Mesh& mesh = ctx.usdData->meshes[meshIndex];
+        if (!mesh.asPoints && !mesh.instanceable) {
+            _writeMesh(ctx.sdfData,
+                       primPath.GetParentPath(),
+                       ctx.materialMap,
+                       mesh,
+                       primPath.GetName(),
+                       SdfPath::EmptyPath(),
+                       primPath);
+            _bindMeshMaterial(ctx.sdfData, primPath, ctx.materialMap, mesh);
+            _writeCustomAttributes(ctx.sdfData, primPath, node.customAttributes);
+            return true;
+        }
+    }
+
     if (node.camera >= 0) {
         _writeCamera(ctx.sdfData, primPath, ctx.usdData->cameras[node.camera]);
     }
@@ -1104,6 +1208,8 @@ _writeNode(WriteSdfContext& ctx, const SdfPath& primPath, const Node& node)
         const NurbData& nurb = ctx.usdData->nurbs[nurbIndex];
         _writeNurb(ctx.sdfData, primPath, nurb);
     }
+
+    _writeCustomAttributes(ctx.sdfData, primPath, node.customAttributes);
 
     _writeNodes(ctx, primPath, node.children);
 
@@ -1286,7 +1392,10 @@ _writeSkeletonAnimation(SdfAbstractData* sdfData,
 }
 
 SdfPath
-_writeMaterial(WriteSdfContext& ctx, const SdfPath& parentPath, const OpenPbrMaterial& material)
+_writeMaterial(WriteSdfContext& ctx,
+               const SdfPath& parentPath,
+               const OpenPbrMaterial& material,
+               const Material* asmSource = nullptr)
 {
     SdfPath materialPath = createMaterialPrimSpec(ctx.sdfData, parentPath, TfToken(material.name));
 
@@ -1310,7 +1419,11 @@ _writeMaterial(WriteSdfContext& ctx, const SdfPath& parentPath, const OpenPbrMat
 #ifdef USD_FILEFORMATS_ENABLE_ASM
     if (ctx.options->writeASM) {
         // Generate a ASM based material network
-        writeAsmMaterial(ctx, materialPath, material, materialInputs);
+        if (asmSource) {
+            writeAsmMaterial(ctx, materialPath, *asmSource, materialInputs);
+        } else {
+            writeAsmMaterial(ctx, materialPath, material, materialInputs);
+        }
     }
 #endif // USD_FILEFORMATS_ENABLE_ASM
 
@@ -1318,6 +1431,8 @@ _writeMaterial(WriteSdfContext& ctx, const SdfPath& parentPath, const OpenPbrMat
         // Generate a MaterialX based material network for OpenPBR
         writeOpenPBR(ctx, materialPath, material, materialInputs);
     }
+
+    _writeCustomAttributes(ctx.sdfData, materialPath, material.customAttributes);
 
     return materialPath;
 }
@@ -1522,7 +1637,7 @@ _writeLayerSdfData(const WriteLayerOptions& options,
         for (const Material& material : usdData.materials) {
             const OpenPbrMaterial openPbrMaterial =
               mapMaterialStructToOpenPbrMaterialStruct(material);
-            ctx.materialMap[i++] = _writeMaterial(ctx, materialsPath, openPbrMaterial);
+            ctx.materialMap[i++] = _writeMaterial(ctx, materialsPath, openPbrMaterial, &material);
 
             SdfPath materialPath = materialsPath.AppendChild(TfToken(material.name));
             printMaterial("layer::write", materialPath, material, ctx.debugTag);

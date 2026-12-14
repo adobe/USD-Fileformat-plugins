@@ -203,7 +203,9 @@ printMaterial(const std::string& header,
 {
     TF_DEBUG_MSG(
       FILE_FORMAT_UTIL,
-      "%s: %s material { %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+      "%s: %s material { "
+      "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s"
+      "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
       debugTag.c_str(),
       header.c_str(),
       path.GetAsString().c_str(),
@@ -239,6 +241,17 @@ printMaterial(const std::string& header,
       printInput(AsmTokens->scatteringDistance, material.scatteringDistance).c_str(),
       printInput(AsmTokens->scatteringDistanceScale, material.scatteringDistanceScale).c_str(),
       printInput(AsmTokens->scatteringColor, material.scatteringColor).c_str(),
+      printInput(AsmTokens->combineNormalAndHeight, material.combineNormalAndHeight).c_str(),
+      printInput(AsmTokens->heightScale, material.displacementScale).c_str(),
+      printInput(AsmTokens->heightLevel, material.displacementLevel).c_str(),
+      printInput(AsmTokens->emissiveIntensity, material.emissiveIntensity).c_str(),
+      printInput(AsmTokens->sheenOpacity, material.sheenOpacity).c_str(),
+      printInput(AsmTokens->dispersion, material.dispersion).c_str(),
+      printInput(AsmTokens->scatter, material.scatter).c_str(),
+      printInput(AsmTokens->scatteringRedShift, material.scatteringRedShift).c_str(),
+      printInput(AsmTokens->scatteringRayleigh, material.scatteringRayleigh).c_str(),
+      printInput(AsmTokens->coatNormalScale, material.clearcoatNormalScale).c_str(),
+      printInput(AsmTokens->volumeThicknessScale, material.volumeThicknessScale).c_str(),
       printClearcoatModelsTransmissionTint(material).c_str(),
       printUnlit(material).c_str());
 }

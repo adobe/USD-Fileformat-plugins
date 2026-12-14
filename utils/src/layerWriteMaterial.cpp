@@ -364,108 +364,231 @@ _createEmissiveIntensityInput(const Input& emission_luminance)
     return Input{ VtValue(luminanceValue) };
 }
 
+namespace {
+
+// Accumulates the inputs of one AdobeStandardMaterial network and authors its shader.
+class AsmNetworkWriter
+{
+public:
+    AsmNetworkWriter(WriteSdfContext& ctx,
+                     const SdfPath& materialPath,
+                     MaterialInputs& materialInputs)
+      : m_ctx(ctx)
+      , m_materialPath(materialPath)
+      , m_materialInputs(materialInputs)
+      , m_parentPath(
+          createPrimSpec(ctx.sdfData, materialPath, AdobeTokens->ASM, UsdShadeTokens->NodeGraph))
+      , m_remapping(ShaderRegistry::getInstance().getAsmInputRemapping())
+    {
+        TF_DEBUG_MSG(FILE_FORMAT_UTIL, "layer::write ASM network %s\n", m_parentPath.GetText());
+    }
+
+    // Writes a constant or textured input through the material interface. Empty inputs are
+    // skipped.
+    void input(const TfToken& name, const Input& input)
+    {
+        if (!input.isEmpty()) {
+            _setupInput(m_ctx,
+                        m_materialPath,
+                        m_parentPath,
+                        name,
+                        input,
+                        m_stReaderResultPathMap,
+                        m_inputValues,
+                        m_inputConnections,
+                        m_remapping,
+                        m_materialInputs);
+        }
+    }
+
+    // Writes a bool flag directly on the shader. Flags cannot be textured.
+    void flag(const TfToken& name, const Input& input)
+    {
+        if (input.isEmpty()) {
+            return;
+        }
+        if (input.image >= 0 || !input.value.IsHolding<bool>()) {
+            TF_WARN("ASM input '%s' only accepts a constant bool; skipping", name.GetText());
+            return;
+        }
+        m_inputValues.emplace_back(name.GetString(), input.value);
+    }
+
+    // Authors the shader and the material's adobe:surface output; returns the shader path.
+    SdfPath finish()
+    {
+        SdfPath outputPath = createShader(m_ctx.sdfData,
+                                          m_parentPath,
+                                          AdobeTokens->ASM,
+                                          AdobeTokens->adobeStandardMaterial,
+                                          "surface",
+                                          m_inputValues,
+                                          m_inputConnections);
+        createShaderOutput(
+          m_ctx.sdfData, m_materialPath, "adobe:surface", SdfValueTypeNames->Token, outputPath);
+        return m_parentPath.AppendChild(AdobeTokens->ASM);
+    }
+
+private:
+    WriteSdfContext& m_ctx;
+    SdfPath m_materialPath;
+    MaterialInputs& m_materialInputs;
+    SdfPath m_parentPath;
+    const InputToMaterialInputTypeMap& m_remapping;
+    InputValues m_inputValues;
+    InputConnections m_inputConnections;
+    std::unordered_map<int, SdfPath> m_stReaderResultPathMap;
+};
+
+// An explicit value wins; otherwise the value the OpenPBR round trip used to imply, if any.
+Input
+_explicitOrImplied(const Input& explicitInput, bool implied, const VtValue& impliedValue)
+{
+    if (!explicitInput.isEmpty()) {
+        return explicitInput;
+    }
+    return implied ? Input{ impliedValue } : Input{};
+}
+
+} // namespace
+
 void
 writeAsmMaterial(WriteSdfContext& ctx,
                  const SdfPath& materialPath,
                  const OpenPbrMaterial& material,
                  MaterialInputs& materialInputs)
 {
-    SdfPath p;
+    AsmNetworkWriter w(ctx, materialPath, materialInputs);
 
-    // This will create a NodeGraph parent prim for all the shading nodes in this network
-    SdfPath parentPath =
-      createPrimSpec(ctx.sdfData, materialPath, AdobeTokens->ASM, UsdShadeTokens->NodeGraph);
-
-    TF_DEBUG_MSG(FILE_FORMAT_UTIL, "layer::write ASM network %s\n", parentPath.GetText());
-
-    InputValues inputValues;
-    InputConnections inputConnections;
-    std::unordered_map<int, SdfPath> stReaderResultPathMap;
-    const InputToMaterialInputTypeMap& remapping =
-      ShaderRegistry::getInstance().getAsmInputRemapping();
-    auto writeInput = [&](const TfToken& name, const Input& input) {
-        if (!input.isEmpty()) {
-            _setupInput(ctx,
-                        materialPath,
-                        parentPath,
-                        name,
-                        input,
-                        stReaderResultPathMap,
-                        inputValues,
-                        inputConnections,
-                        remapping,
-                        materialInputs);
-        }
-    };
-
-    writeInput(AsmTokens->baseColor, material.base_color);
-    writeInput(AsmTokens->roughness, material.specular_roughness);
-    writeInput(AsmTokens->metallic, material.base_metalness);
-    writeInput(AsmTokens->opacity, material.geometry_opacity);
-    writeInput(AsmTokens->specularLevel, material.specular_weight);
-    writeInput(AsmTokens->specularEdgeColor, material.specular_color);
-    writeInput(AsmTokens->normal, material.geometry_normal);
+    w.input(AsmTokens->baseColor, material.base_color);
+    w.input(AsmTokens->roughness, material.specular_roughness);
+    w.input(AsmTokens->metallic, material.base_metalness);
+    w.input(AsmTokens->opacity, material.geometry_opacity);
+    w.input(AsmTokens->specularLevel, material.specular_weight);
+    w.input(AsmTokens->specularEdgeColor, material.specular_color);
+    w.input(AsmTokens->normal, material.geometry_normal);
     if (material.normalScale != 1.0f) {
-        writeInput(AsmTokens->normalScale, Input{ VtValue(material.normalScale) });
+        w.input(AsmTokens->normalScale, Input{ VtValue(material.normalScale) });
     }
 
     // combineNormalAndHeight = false (flag) (no source info)
 
-    writeInput(AsmTokens->height, material.displacement);
+    w.input(AsmTokens->height, material.displacement);
     // heightScale (no source info)
     // heightLevel (no source info)
-    writeInput(AsmTokens->anisotropyLevel, material.specular_roughness_anisotropy);
+    w.input(AsmTokens->anisotropyLevel, material.specular_roughness_anisotropy);
     // Note, this is just a pass through. OpenPBR does not support an anisotropy angle input
-    writeInput(AsmTokens->anisotropyAngle, material.anisotropyAngle);
-    writeInput(AsmTokens->emissiveIntensity,
-               _createEmissiveIntensityInput(material.emission_luminance));
-    writeInput(AsmTokens->emissive, material.emission_color);
-    writeInput(AsmTokens->sheenOpacity, material.fuzz_weight);
-    writeInput(AsmTokens->sheenColor, material.fuzz_color);
-    writeInput(AsmTokens->sheenRoughness, material.fuzz_roughness);
-    writeInput(AsmTokens->translucency, material.transmission_weight);
-    writeInput(AsmTokens->IOR, material.specular_ior);
+    w.input(AsmTokens->anisotropyAngle, material.anisotropyAngle);
+    w.input(AsmTokens->emissiveIntensity,
+            _createEmissiveIntensityInput(material.emission_luminance));
+    w.input(AsmTokens->emissive, material.emission_color);
+    w.input(AsmTokens->sheenOpacity, material.fuzz_weight);
+    w.input(AsmTokens->sheenColor, material.fuzz_color);
+    w.input(AsmTokens->sheenRoughness, material.fuzz_roughness);
+    w.input(AsmTokens->translucency, material.transmission_weight);
+    w.input(AsmTokens->IOR, material.specular_ior);
     // XXX This is only correct when transmission_dispersion_abbe_number is at the default of 20
-    writeInput(AsmTokens->dispersion, material.transmission_dispersion_scale);
-    writeInput(AsmTokens->absorptionColor, material.transmission_color);
-    writeInput(AsmTokens->absorptionDistance, material.transmission_depth);
+    w.input(AsmTokens->dispersion, material.transmission_dispersion_scale);
+    w.input(AsmTokens->absorptionColor, material.transmission_color);
+    w.input(AsmTokens->absorptionDistance, material.transmission_depth);
     // XXX subsurface_weight could be a textured floating point value. We currently don't have a
     // way to express that with ASM
     if (!material.subsurface_weight.isEmpty()) {
-        inputValues.emplace_back("scatter", true);
+        w.flag(AsmTokens->scatter, Input{ VtValue(true) });
     }
-    writeInput(AsmTokens->scatteringColor, material.subsurface_color);
-    writeInput(AsmTokens->scatteringDistance, material.subsurface_radius);
+    w.input(AsmTokens->scatteringColor, material.subsurface_color);
+    w.input(AsmTokens->scatteringDistance, material.subsurface_radius);
     // XXX a precise value conversion is rather complicated
-    writeInput(AsmTokens->scatteringDistanceScale, material.subsurface_radius_scale);
+    w.input(AsmTokens->scatteringDistanceScale, material.subsurface_radius_scale);
     // scatteringRedShift (no source info)
     // scatteringRayleigh (no source info)
-    writeInput(AsmTokens->coatOpacity, material.coat_weight);
-    writeInput(AsmTokens->coatColor, material.coat_color);
-    writeInput(AsmTokens->coatRoughness, material.coat_roughness);
-    writeInput(AsmTokens->coatIOR, material.coat_ior);
+    w.input(AsmTokens->coatOpacity, material.coat_weight);
+    w.input(AsmTokens->coatColor, material.coat_color);
+    w.input(AsmTokens->coatRoughness, material.coat_roughness);
+    w.input(AsmTokens->coatIOR, material.coat_ior);
     // Note, this is just a pass through. OpenPBR does not support a coatSpecularLevel input
-    writeInput(AsmTokens->coatSpecularLevel, material.coatSpecularLevel);
-    writeInput(AsmTokens->coatNormal, material.geometry_coat_normal);
+    w.input(AsmTokens->coatSpecularLevel, material.coatSpecularLevel);
+    w.input(AsmTokens->coatNormal, material.geometry_coat_normal);
     // coatNormalScale (the scale is part of the coatNormal `scale` or `value`)
 
-    writeInput(AsmTokens->ambientOcclusion, material.occlusion);
+    w.input(AsmTokens->ambientOcclusion, material.occlusion);
     // Note, this is just a pass through. OpenPBR does not support a volumeThickness input
-    writeInput(AsmTokens->volumeThickness, material.volumeThickness);
+    w.input(AsmTokens->volumeThickness, material.volumeThickness);
     // volumeThicknessScale (the scale is part of the volumeThickness `scale` or `value`)
 
-    // Create Adobe Standard Material shader
-    SdfPath outputPath = createShader(ctx.sdfData,
-                                      parentPath,
-                                      AdobeTokens->ASM,
-                                      AdobeTokens->adobeStandardMaterial,
-                                      "surface",
-                                      inputValues,
-                                      inputConnections);
-    createShaderOutput(
-      ctx.sdfData, materialPath, "adobe:surface", SdfValueTypeNames->Token, outputPath);
+    createExtraConstantAttribute(ctx.sdfData, material, w.finish());
+}
 
-    SdfPath surfaceShaderPath = parentPath.AppendChild(AdobeTokens->ASM);
-    createExtraConstantAttribute(ctx.sdfData, material, surfaceShaderPath);
+void
+writeAsmMaterial(WriteSdfContext& ctx,
+                 const SdfPath& materialPath,
+                 const Material& material,
+                 MaterialInputs& materialInputs)
+{
+    AsmNetworkWriter w(ctx, materialPath, materialInputs);
+
+    // Same float arithmetic as the round trip through OpenPBR's emission_luminance
+    float legacyEmissiveIntensity = kAsmToOpenPbrEmissionFactor;
+    legacyEmissiveIntensity *= kOpenPbrToAsmEmissionFactor;
+    const bool impliesScatter =
+      !material.scatteringColor.isEmpty() || !material.scatteringDistance.isEmpty();
+
+    w.input(AsmTokens->baseColor, material.diffuseColor);
+    w.input(AsmTokens->roughness, material.roughness);
+    w.input(AsmTokens->metallic, material.metallic);
+    w.input(AsmTokens->opacity, material.opacity);
+    w.input(AsmTokens->specularLevel, material.specularLevel);
+    w.input(AsmTokens->specularEdgeColor, material.specularColor);
+    w.input(AsmTokens->normal, material.normal);
+    // Textures pass through; constants must be float, and 1.0 (the ASM default) is omitted
+    if (material.normalScale.image >= 0) {
+        w.input(AsmTokens->normalScale, material.normalScale);
+    } else if (!material.normalScale.isEmpty()) {
+        if (!material.normalScale.value.IsHolding<float>()) {
+            TF_WARN("ASM input 'normalScale' expects a float constant; skipping");
+        } else if (material.normalScale.value.UncheckedGet<float>() != 1.0f) {
+            w.input(AsmTokens->normalScale, material.normalScale);
+        }
+    }
+    w.flag(AsmTokens->combineNormalAndHeight, material.combineNormalAndHeight);
+    w.input(AsmTokens->height, material.displacement);
+    w.input(AsmTokens->heightScale, material.displacementScale);
+    w.input(AsmTokens->heightLevel, material.displacementLevel);
+    w.input(AsmTokens->anisotropyLevel, material.anisotropyLevel);
+    w.input(AsmTokens->anisotropyAngle, material.anisotropyAngle);
+    w.input(AsmTokens->emissiveIntensity,
+            _explicitOrImplied(material.emissiveIntensity,
+                               !material.emissiveColor.isEmpty(),
+                               VtValue(legacyEmissiveIntensity)));
+    w.input(AsmTokens->emissive, material.emissiveColor);
+    w.input(
+      AsmTokens->sheenOpacity,
+      _explicitOrImplied(material.sheenOpacity, !material.sheenColor.isEmpty(), VtValue(1.0f)));
+    w.input(AsmTokens->sheenColor, material.sheenColor);
+    w.input(AsmTokens->sheenRoughness, material.sheenRoughness);
+    w.input(AsmTokens->translucency, material.transmission);
+    w.input(AsmTokens->IOR, material.ior);
+    w.input(AsmTokens->dispersion, material.dispersion);
+    w.input(AsmTokens->absorptionColor, material.absorptionColor);
+    w.input(AsmTokens->absorptionDistance, material.absorptionDistance);
+    w.flag(AsmTokens->scatter, _explicitOrImplied(material.scatter, impliesScatter, VtValue(true)));
+    w.input(AsmTokens->scatteringColor, material.scatteringColor);
+    w.input(AsmTokens->scatteringDistance, material.scatteringDistance);
+    w.input(AsmTokens->scatteringDistanceScale, material.scatteringDistanceScale);
+    w.input(AsmTokens->scatteringRedShift, material.scatteringRedShift);
+    w.input(AsmTokens->scatteringRayleigh, material.scatteringRayleigh);
+    w.input(AsmTokens->coatOpacity, material.clearcoat);
+    w.input(AsmTokens->coatColor, material.clearcoatColor);
+    w.input(AsmTokens->coatRoughness, material.clearcoatRoughness);
+    w.input(AsmTokens->coatIOR, material.clearcoatIor);
+    w.input(AsmTokens->coatSpecularLevel, material.clearcoatSpecular);
+    w.input(AsmTokens->coatNormal, material.clearcoatNormal);
+    w.input(AsmTokens->coatNormalScale, material.clearcoatNormalScale);
+    w.input(AsmTokens->ambientOcclusion, material.occlusion);
+    w.input(AsmTokens->volumeThickness, material.volumeThickness);
+    w.input(AsmTokens->volumeThicknessScale, material.volumeThicknessScale);
+
+    createExtraConstantAttribute(
+      ctx.sdfData, mapMaterialStructToOpenPbrMaterialStruct(material), w.finish());
 }
 }

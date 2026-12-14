@@ -14,6 +14,7 @@ governing permissions and limitations under the License.
 #include "api.h"
 
 #include <assetResolver/sbsarAsset.h>
+#include <sbsarEngine/engineBackend.h>
 
 #include <substance/framework/framework.h>
 #include <substance/framework/renderresult.h>
@@ -35,15 +36,11 @@ PXR_NAMESPACE_CLOSE_SCOPE
 //! \see plugInfo.json.in to see how .sbsarImage and SbsarImage are link
 //! together \see SBSARPackageResolver to see where .sbsarImage are created
 
-class SbsarImage final : public PXR_NS::HioImage
+class USDSBSAR_API SbsarImage final : public PXR_NS::HioImage
 {
 public:
-    static uint32_t getBytePerPixel(unsigned char pixelFormat);
-
     using Base = HioImage;
-    USDSBSAR_API
     SbsarImage();
-    USDSBSAR_API
     ~SbsarImage() override;
 
     //! @{ HioImage overrides
@@ -76,12 +73,15 @@ protected:
     //! @} HioImage overrides
 private:
     const char* _GetBuffer() const;
-    unsigned char _GetPixelFormat() const;
+
+    // Backend-owned CPU pixel buffer. Populated only if the active backend's rendered result
+    // isn't already CPU-resident (e.g. a GPU readback); see IEngineBackend::describeResult().
+    adobe::usd::sbsar::EngineImageBuffer mOwnedBuffer;
 
     std::string mFilename;
-    bool mIsColorSpaceSRGB;
-    PXR_NS::HioFormat mFormat;
-    int mBytePerPixel;
+    bool mIsColorSpaceSRGB = false;
+    PXR_NS::HioFormat mFormat = PXR_NS::HioFormatUNorm8Vec4;
+    int mBytePerPixel = 4;
 
     std::shared_ptr<adobe::usd::sbsar::SbsarAsset> mSbsarAsset;
     std::shared_ptr<SubstanceAir::RenderResultImage> mRenderResultImage;

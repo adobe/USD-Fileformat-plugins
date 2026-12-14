@@ -10,6 +10,7 @@ OF ANY KIND, either express or implied. See the License for the specific languag
 governing permissions and limitations under the License.
 */
 #include <sbsarDebug.h>
+#include <sbsarEngine/engineBackend.h>
 #include <sbsarEngine/sbsarInputImageCache.h>
 #include <sbsarEngine/sbsarRenderThread.h>
 
@@ -17,6 +18,7 @@ governing permissions and limitations under the License.
 
 #include <pxr/base/tf/diagnosticLite.h>
 #include <pxr/imaging/hio/image.h>
+#include <pxr/imaging/hio/types.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -31,7 +33,7 @@ struct InputImageCacheData
 {
     //! Input image.
     InputImage::SPtr image;
-    //! Resolved file path stored so SAL callers can re-load the image with a GPU-compatible API.
+    //! Resolved file path stored so callers can re-load the image with a GPU-compatible API.
     std::string path;
     //! Creation time of the image, or last access time.
     std::chrono::time_point<std::chrono::steady_clock> lastAccessTime;
@@ -51,114 +53,6 @@ struct InputImageCache
     std::size_t size = 0;
 };
 
-//! Convert HioFormat to SubstancePixelFormat.
-//! Some HioFormat are not supported by Substance engine.
-unsigned char
-toSubstancePixelFormat(HioFormat format)
-{
-    switch (format) {
-        case HioFormatUNorm8:
-            return Substance_PF_8I | Substance_PF_L;
-        case HioFormatUNorm8Vec3:
-            return Substance_PF_8I | Substance_PF_RGB;
-        case HioFormatUNorm8Vec4:
-            return Substance_PF_8I | Substance_PF_RGBA;
-        case HioFormatFloat16:
-            return Substance_PF_16F | Substance_PF_L;
-        case HioFormatFloat16Vec3:
-            return Substance_PF_16F | Substance_PF_RGB;
-        case HioFormatFloat16Vec4:
-            return Substance_PF_16F | Substance_PF_RGBA;
-        case HioFormatFloat32:
-            return Substance_PF_32F | Substance_PF_L;
-        case HioFormatFloat32Vec3:
-            return Substance_PF_32F | Substance_PF_RGB;
-        case HioFormatFloat32Vec4:
-            return Substance_PF_32F | Substance_PF_RGBA;
-        case HioFormatInt16:
-            return Substance_PF_16I | Substance_PF_L;
-        case HioFormatInt16Vec3:
-            return Substance_PF_16I | Substance_PF_RGB;
-        case HioFormatInt16Vec4:
-            return Substance_PF_16I | Substance_PF_RGBA;
-        case HioFormatUNorm8srgb:
-            return Substance_PF_8I | Substance_PF_L | Substance_PF_sRGB;
-        case HioFormatUNorm8Vec3srgb:
-            return Substance_PF_8I | Substance_PF_RGB | Substance_PF_sRGB;
-        case HioFormatUNorm8Vec4srgb:
-            return Substance_PF_8I | Substance_PF_RGBA | Substance_PF_sRGB;
-        case HioFormatSNorm8:
-        case HioFormatSNorm8Vec3:
-        case HioFormatSNorm8Vec4:
-        case HioFormatDouble64:
-        case HioFormatDouble64Vec3:
-        case HioFormatDouble64Vec4:
-        case HioFormatUInt16:
-        case HioFormatUInt16Vec3:
-        case HioFormatUInt16Vec4:
-        case HioFormatUInt32:
-        case HioFormatUInt32Vec3:
-        case HioFormatUInt32Vec4:
-        case HioFormatInt32:
-        case HioFormatInt32Vec3:
-        case HioFormatInt32Vec4:
-        case HioFormatUNorm8Vec2:
-        case HioFormatSNorm8Vec2:
-        case HioFormatFloat16Vec2:
-        case HioFormatFloat32Vec2:
-        case HioFormatDouble64Vec2:
-        case HioFormatUInt16Vec2:
-        case HioFormatInt16Vec2:
-        case HioFormatUInt32Vec2:
-        case HioFormatInt32Vec2:
-        case HioFormatUNorm8Vec2srgb:
-        case HioFormatBC6FloatVec3:
-        case HioFormatBC6UFloatVec3:
-        case HioFormatBC7UNorm8Vec4:
-        case HioFormatBC7UNorm8Vec4srgb:
-        case HioFormatBC1UNorm8Vec4:
-        case HioFormatBC3UNorm8Vec4:
-            TF_RUNTIME_ERROR("SbsarRender: Unsupported HioFormat %i", format);
-            return 0;
-        case HioFormatCount:
-        case HioFormatInvalid:
-            TF_RUNTIME_ERROR("SbsarRender: Invalid HioFormat");
-            return 0;
-    }
-    TF_RUNTIME_ERROR("SbsarRender: Invalid HioFormat");
-    return 0;
-}
-
-//! Convert HioImage to InputImage.
-std::pair<InputImage::SPtr, size_t>
-toInputImage(const HioImageSharedPtr& img)
-{
-    if (img == nullptr) {
-        TF_RUNTIME_ERROR("SbsarRender: Failed to convert HioImage to InputImage");
-        return { nullptr, 0 };
-    }
-    unsigned char substanceFormat = toSubstancePixelFormat(img->GetFormat());
-    SubstanceTexture texture = { nullptr, // Buffer will be set later
-                                 static_cast<unsigned short>(img->GetWidth()),
-                                 static_cast<unsigned short>(img->GetHeight()),
-                                 substanceFormat,
-                                 Substance_ChanOrder_RGBA,
-                                 1 };
-    InputImage::SPtr inputImage = InputImage::create(texture);
-    InputImage::ScopedAccess access(inputImage);
-    // Fill image
-    HioImage::StorageSpec storage;
-    storage.width = img->GetWidth();
-    storage.height = img->GetHeight();
-    storage.format = img->GetFormat();
-    storage.depth = 0;
-    storage.flipped = false;
-    storage.data = access->buffer;
-    img->Read(storage);
-
-    return { inputImage, access.getSize() };
-}
-
 //! Clean the cache by removing the oldest 10% of the images.
 void
 _cleanCache(InputImageCache& inputImageCache)
@@ -168,8 +62,8 @@ _cleanCache(InputImageCache& inputImageCache)
     std::chrono::time_point<std::chrono::steady_clock> oldtestTimeToRemove;
     std::map<std::chrono::time_point<std::chrono::steady_clock>, std::size_t> timeSizeMap;
     for (auto& [hash, imageData] : inputImageCache.cache) {
-        InputImage::ScopedAccess access(imageData.image);
-        timeSizeMap[imageData.lastAccessTime] = access.getSize();
+        timeSizeMap[imageData.lastAccessTime] =
+          getEngineBackend().inputImageSize(imageData.image, imageData.size);
     }
     std::size_t currentSize = 0;
     std::size_t toDeleteSize = inputImageCache.size / 10;
@@ -216,10 +110,13 @@ _loadAndAddInputImageData(InputImageCache& inputImageCache, const std::string& r
         return 0;
     }
 
-    InputImageCacheData data;
-    auto [inputImage, size] = toInputImage(image);
-    if (inputImage == nullptr)
+    auto [inputImage, size] = getEngineBackend().loadInputImageCacheEntry(image);
+    // A null image with zero size signals a genuine conversion failure. A null image with a
+    // nonzero size is a deliberately deferred entry, not a failure.
+    if (inputImage == nullptr && size == 0)
         return 0;
+
+    InputImageCacheData data;
     data.image = inputImage;
     data.path = resolvedAssetPath;
     data.size = size;
@@ -260,6 +157,12 @@ _getGlobalInputImageCache()
 }
 
 } // end anonymous namespace
+
+void
+initializeInputImageCache()
+{
+    (void)_getGlobalInputImageCache();
+}
 
 std::size_t
 addImageToInputImageCache(const std::string& resolvedAssetPath)

@@ -16,6 +16,8 @@ governing permissions and limitations under the License.
 
 #include <sandbox/hardening/hardening.h>
 
+#include "hardeningEnv.h"
+
 #include <pxr/base/tf/diagnostic.h>
 
 // windows.h must precede sddl.h: sddl.h's declarations (e.g. ConvertStringSidToSid) are gated
@@ -25,6 +27,9 @@ governing permissions and limitations under the License.
 
 #include <sddl.h>
 
+#include <cstdlib>
+#include <filesystem>
+
 PXR_NAMESPACE_USING_DIRECTIVE
 
 namespace adobe::usd::sandbox::hardening {
@@ -32,16 +37,34 @@ namespace adobe::usd::sandbox::hardening {
 /* Windows launch hardening is a no-op: restrictions are applied worker-side via
  * ApplyProcessRestrictions(), not at launch time. */
 LaunchHardening
-BuildLaunchHardening(const LaunchHardeningArgs& /*args*/)
+BuildLaunchHardening(const LaunchHardeningArgs& args)
 {
-    return {};
-}
-
-// Return the shared-memory name prefix for Windows: a Local namespace object name.
-std::string
-GetShmNamePrefix()
-{
-    return "Local\\UsdSharedMemory_";
+    LaunchHardening result;
+    result.environment = BuildBaseChildEnvironment(args.proxyPluginPath, args.unsafePluginRoot);
+    for (const char* var : { "SystemRoot",
+                             "windir",
+                             "SystemDrive",
+                             "ComSpec",
+                             "PATHEXT",
+                             "PROCESSOR_ARCHITECTURE",
+                             "NUMBER_OF_PROCESSORS",
+                             "ProgramData",
+                             "ProgramFiles",
+                             "ProgramFiles(x86)",
+                             "USERPROFILE",
+                             "APPDATA",
+                             "LOCALAPPDATA" }) {
+        if (const char* v = std::getenv(var)) {
+            result.environment[var] = v;
+        }
+    }
+    // Low-integrity child can only write under %USERPROFILE%\AppData\LocalLow.
+    if (const char* up = std::getenv("USERPROFILE")) {
+        const std::string tmp = (std::filesystem::path(up) / "AppData" / "LocalLow").string();
+        result.environment["TEMP"] = tmp;
+        result.environment["TMP"] = tmp;
+    }
+    return result;
 }
 
 /* Apply Windows worker-side restrictions. Import: lower the process integrity to Low.

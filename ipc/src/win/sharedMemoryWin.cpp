@@ -10,11 +10,16 @@ OF ANY KIND, either express or implied. See the License for the specific languag
 governing permissions and limitations under the License.
 */
 
+// Must precede all includes for <stdlib.h> to declare rand_s.
+#define _CRT_RAND_S
+
 #include "sharedMemoryWin.h"
 #include "utilitiesWin.h"
 
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/stringUtils.h>
 
+#include <cstdlib>
 #include <cstring>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -45,9 +50,6 @@ SharedMemoryWin::Create(const std::string& name, size_t size)
         return false;
     }
 
-    _name = name;
-    _size = size;
-
     if (_mapFile != nullptr) {
         TF_WARN("IPC: Shared memory already created");
         return false;
@@ -66,29 +68,42 @@ SharedMemoryWin::Create(const std::string& name, size_t size)
     }
 
     // CreateFileMapping takes the maximum size as a high/low DWORD pair that together form a
-    // 64-bit value. Split the full _size across both halves so the mapping spans the entire
+    // 64-bit value. Split the full size across both halves so the mapping spans the entire
     // region: the host-side bounds checks (SharedMemory::Read/Write) validate against the full
     // 64-bit _size, so the mapping must be at least that large or a >4 GiB asset would read or
     // write out of bounds. Casting through uint64_t keeps the >> 32 shift well-defined. 64-bit
     // process only (see doc/build/windows.md).
-    const uint64_t size64 = static_cast<uint64_t>(_size);
-    _mapFile = CreateFileMapping(INVALID_HANDLE_VALUE,
-                                 &sa,
-                                 PAGE_READWRITE,
-                                 static_cast<DWORD>(size64 >> 32),
-                                 static_cast<DWORD>(size64 & 0xFFFFFFFFu),
-                                 _name.c_str());
+    const uint64_t size64 = static_cast<uint64_t>(size);
+    // We don't want to overwrite an existing mapping, but Windows will not warn us when we create
+    // it if one already existed under that name. Only GetLastError reports it, so we reset the
+    // error here and check it below to see if the mapping existed previously
+    SetLastError(ERROR_SUCCESS);
+    HANDLE mapFile = CreateFileMapping(INVALID_HANDLE_VALUE,
+                                       &sa,
+                                       PAGE_READWRITE,
+                                       static_cast<DWORD>(size64 >> 32),
+                                       static_cast<DWORD>(size64 & 0xFFFFFFFFu),
+                                       name.c_str());
+    const DWORD createError = GetLastError();
 
-    if (_mapFile == nullptr) {
-        TF_WARN("IPC: CreateFileMapping failed (error %lu)", GetLastError());
+    if (mapFile == nullptr) {
+        TF_WARN("IPC: CreateFileMapping failed (error %lu)", createError);
         return false;
     }
+    if (createError == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mapFile);
+        TF_WARN("IPC: Shared memory '%s' already exists", name.c_str());
+        return false;
+    }
+
+    _mapFile = mapFile;
+    _name = name;
+    _size = size;
 
     _buf = MapViewOfFile(_mapFile, FILE_MAP_WRITE, 0, 0, 0);
     if (_buf == nullptr) {
         TF_WARN("IPC: MapViewOfFile failed (error %lu)", GetLastError());
-        CloseHandle(_mapFile);
-        _mapFile = nullptr;
+        Clean();
         return false;
     }
 
@@ -123,6 +138,13 @@ SharedMemoryWin::Connect(const std::string& name, size_t size)
     return true;
 }
 
+bool
+SharedMemoryWin::MakeAnonymous()
+{
+    // No-op: Windows frees a mapping, name included, when its last handle closes.
+    return _buf != nullptr;
+}
+
 void
 SharedMemoryWin::Clean()
 {
@@ -136,6 +158,23 @@ SharedMemoryWin::Clean()
     }
     _size = 0;
     _name.clear();
+}
+
+std::string
+MakeSharedMemoryName(const std::string& stem)
+{
+    unsigned int high = 0;
+    unsigned int low = 0;
+    if (rand_s(&high) != 0 || rand_s(&low) != 0) {
+        TF_WARN("IPC: Failed to generate a random shared memory name");
+        return std::string();
+    }
+    // "Local\<stem><pid in hex>_<12 random hex chars>" (16 + 32 random bits)
+    return TfStringPrintf("Local\\%s%lx_%04x%08x",
+                          stem.c_str(),
+                          static_cast<unsigned long>(GetCurrentProcessId()),
+                          high & 0xFFFFu,
+                          low);
 }
 
 } // namespace adobe::usd::ipc

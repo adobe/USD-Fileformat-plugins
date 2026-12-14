@@ -5,6 +5,7 @@ option(substance_DIR
 cmake_dependent_option(USDSBSAR_ENABLE_INSTALL "Enable installation of plugin artifacts" ON "USD_FILEFORMATS_ENABLE_INSTALL" OFF)
 # Substance Engine options
 option(USDSBSAR_ENABLE_VULKAN "Enable Vulkan as backend for Substance Engine" OFF)
+
 # Plugin features options
 option(USDSBSAR_ENABLE_TEXTURE_TRANSFORM "Enables properties for tiling/scaling/rotating textures" ON)
 option(USDSBSAR_ENABLE_FIX_STORM_16BIT "Enables fix storm 16bit textures issues" ON)
@@ -91,6 +92,7 @@ endif()
 find_package(ZLIB REQUIRED)
 
 include(substance_engine)
+
 add_subdirectory(src)
 
 # Pass this list from the src/CMakeLists.txt to the parent scope

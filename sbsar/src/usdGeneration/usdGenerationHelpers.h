@@ -18,6 +18,7 @@ governing permissions and limitations under the License.
 #include <substance/iotype.h>
 
 #include <pxr/base/js/json.h>
+#include <pxr/base/tf/token.h>
 #include <pxr/usd/sdf/abstractData.h>
 #include <pxr/usd/sdf/assetPath.h>
 #include <pxr/usd/sdf/valueTypeName.h>
@@ -152,6 +153,14 @@ hasUsage(const std::string& usage, const SubstanceAir::GraphDesc& graphDesc);
 /// @return True if the graph has the specified usage output and it is of image type
 bool
 hasImageUsage(const std::string& usage, const SubstanceAir::GraphDesc& graphDesc);
+
+/// @brief Get an image output's stored encoding from its declared pixel format.
+/// If multiple image outputs share the usage, the last in graph order wins, matching rendering.
+/// @param usage Usage identifying the image output
+/// @param graphDesc Graph containing the image output
+/// @return sRGB or raw, or an empty token with a coding error if the image usage is absent
+PXR_NS::TfToken
+getImageColorSpace(const std::string& usage, const SubstanceAir::GraphDesc& graphDesc);
 
 /// @brief Check if a graph has an output channel with the specified usage name, return true and
 /// output type, otherwise return false

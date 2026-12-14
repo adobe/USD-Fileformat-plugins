@@ -11,9 +11,13 @@ governing permissions and limitations under the License.
 */
 #include <fileformatutils/naming.h>
 
-#include <pxr/base/tf/unicodeUtils.h>
-
+// <cstdint> must precede <pxr/base/tf/unicodeUtils.h>: that USD header uses
+// fixed-width int types (uint32_t) without including <cstdint> itself, so it
+// has to be pulled in first for the Linux build. Intentionally out of the
+// usual stdlib-last order — do not reorder.
 #include <cstdint>
+
+#include <pxr/base/tf/unicodeUtils.h>
 
 using namespace PXR_NS;
 

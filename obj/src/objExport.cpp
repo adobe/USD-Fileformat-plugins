@@ -16,6 +16,7 @@ governing permissions and limitations under the License.
 #include <fileformatutils/images.h>
 #include <numeric>
 #include <pxr/usd/usdGeom/tokens.h>
+#include <utility>
 
 using namespace PXR_NS;
 
@@ -30,7 +31,8 @@ template<typename T>
 void
 writeObjMaterialValue(T& objValue, const Input& input)
 {
-    if (input.value.IsHolding<T>()) {
+    // A textured input's value is the texture reader's fallback; MTL would multiply it in.
+    if (input.image < 0 && input.value.IsHolding<T>()) {
         objValue = input.value.Get<T>();
     }
 }
@@ -120,13 +122,44 @@ exportMesh(Obj& obj,
         v.Normalize();
     }
     if (m.subsets.size()) {
+        const size_t faceCount = m.faces.size();
         for (const Subset& usdSubset : m.subsets) {
+            // readLayer already drops subset face indices that don't name a face of the mesh, but
+            // exportObj accepts any UsdData, so check again rather than index past the face array.
+            VtIntArray validFaces;
+            validFaces.reserve(usdSubset.faces.size());
+            size_t outOfRangeCount = 0;
+            int firstOutOfRange = 0;
+            for (int faceIdx : usdSubset.faces) {
+                if (faceIdx < 0 || static_cast<size_t>(faceIdx) >= faceCount) {
+                    if (outOfRangeCount == 0) {
+                        firstOutOfRange = faceIdx;
+                    }
+                    ++outOfRangeCount;
+                    continue;
+                }
+                validFaces.push_back(faceIdx);
+            }
+            if (outOfRangeCount > 0) {
+                TF_WARN("OBJ export: mesh '%s' subset has %zu out-of-range face "
+                        "index/indices (first: %d, valid range [0, %zu)); ignoring.",
+                        m.name.c_str(),
+                        outOfRangeCount,
+                        firstOutOfRange,
+                        faceCount);
+            }
+            if (validFaces.empty()) {
+                continue;
+            }
             g.subsets.push_back(ObjSubset());
             ObjSubset& s = g.subsets.back();
             s.material = usdSubset.material;
-            s.faces = usdSubset.faces;
+            s.faces = std::move(validFaces);
         }
-    } else {
+    }
+    // Export the whole mesh with its own material when it has no subsets, or none of its subsets
+    // has a valid face, so the mesh's faces aren't silently lost.
+    if (g.subsets.empty()) {
         g.subsets.push_back(ObjSubset());
         ObjSubset& s = g.subsets.back();
         s.material = m.material;

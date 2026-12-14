@@ -169,20 +169,28 @@ SandboxedExport(const std::string& resolvedPath, SandboxProtocol& protocol)
     }
 
     AssetReader assetReader(protocol.GetSharedMemory());
-    assetReader.ProcessAssetsFromSharedMemory(
-      [](const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset) {
-          auto writableAsset =
-            ArGetResolver().OpenAssetForWrite(ArResolvedPath(path), ArResolver::WriteMode::Replace);
-          if (writableAsset) {
+    if (!assetReader.ProcessAssetsFromSharedMemory(
+          [](const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset) -> bool {
+              std::shared_ptr<ArWritableAsset> writableAsset = ArGetResolver().OpenAssetForWrite(
+                ArResolvedPath(path), ArResolver::WriteMode::Replace);
+              if (!writableAsset) {
+                  TF_WARN("(SANDBOX) Failed to open asset for writing: %s\n", path.c_str());
+                  return false;
+              }
               std::vector<char> buffer(asset->GetSize());
               asset->Read(buffer.data(), buffer.size(), 0);
               writableAsset->Write(buffer.data(), buffer.size(), 0);
               writableAsset->Close();
-          } else {
-              TF_WARN("(SANDBOX) Failed to open asset for writing: %s\n", path.c_str());
-          }
-      });
+              return true;
+          },
+          inMemoryURI)) {
+        TF_WARN("(SANDBOX) Shared-memory transfer failed and no asset could be recovered during "
+                "export\n");
+        return false;
+    }
 
+    // ProcessAssetsFromSharedMemory now guarantees the main USD transferred; FindOrOpen still
+    // opens (and parses) it.
     SdfLayerRefPtr layer = SdfLayer::FindOrOpen(inMemoryURI);
     if (!layer) {
         TF_WARN("(SANDBOX) Failed to open document: %s\n", inMemoryURI.c_str());

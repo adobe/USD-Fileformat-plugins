@@ -89,7 +89,11 @@ The sandbox is deliberately transparent, so a sandboxed conversion returns the s
 (HOST) Using sandbox to read asset: <asset>
 ```
 
-Export currently prints no equivalent warning; use the debug flag below to confirm a sandboxed export.
+Sandboxed export prints the corresponding warning:
+
+```
+(HOST) Using sandbox to write asset: <asset>
+```
 
 For a full trace, set `TF_DEBUG=FILE_FORMAT_SANDBOXPROXY` to print every sandbox proxy message, many tagged `(HOST)` or `(SANDBOX)` to show which process emitted them. The wildcard `TF_DEBUG=FILE_FORMAT*` also enables these (along with the other file-format plugins' debug output).
 
@@ -107,6 +111,10 @@ It is also **opt-in and OFF by default.** Every per-plugin sandbox flag defaults
 
 On every platform the parser runs in a **separate, lower-privilege subprocess**, so a crash or memory-corruption exploit is contained there rather than in the host process. The per-platform OS hardening below is layered on top of that isolation, and it is **uneven across platforms**. Do not assume a sandboxed parser is uniformly blocked from the filesystem, the network, or spawning processes; what actually holds on each platform is described below.
 
+The worker receives a curated environment rather than the host's full environment: `PXR_*`,
+`USD_*`, `TF_DEBUG`, and `PATH`, plus platform-specific runtime variables. Only the explicit IPC
+descriptors or handles are inherited in addition to standard input/output/error.
+
 ### macOS (applied via `sandbox-exec`)
 
 Enforced:
@@ -116,8 +124,13 @@ Enforced:
 
 Not enforced / broad:
 
+- **Process execution is allowed** so `sandbox-exec` can launch the worker; a compromised worker is not blocked from executing other binaries.
 - **Broad temp access** — `/private/tmp` is granted both read and write, and `TMPDIR` is repointed there for the worker.
 - `sandbox-exec` itself is **deprecated** by Apple (still widely used, including by Apple's own tools).
+
+`SandboxLibraryPath` in the proxy's `plugInfo.json` accepts colon-separated library roots.
+Relative roots are resolved from the `SandboxedProcess` executable's directory, not the host
+application or Python interpreter. Absolute roots are unchanged.
 
 ### Windows
 

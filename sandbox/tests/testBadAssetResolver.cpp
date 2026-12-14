@@ -14,6 +14,7 @@ governing permissions and limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <pxr/usd/ar/asset.h>
 #include <pxr/usd/ar/resolver.h>
 #include <pxr/usd/sdf/attributeSpec.h>
 #include <pxr/usd/sdf/layer.h>
@@ -47,7 +48,7 @@ TEST(BadAssetResolver, ResolvesInert)
              "sandbox proxy plugins); validated under the package-install / CI test env.";
     }
     EXPECT_EQ(resolved.GetPathString(), uri);
-    EXPECT_EQ(ArGetResolver().OpenAsset(resolved), nullptr);
+    EXPECT_FALSE(ArGetResolver().OpenAsset(resolved));
 }
 
 TEST(Quarantine, RoundTripThroughReveal)

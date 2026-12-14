@@ -283,19 +283,24 @@ importAnisotropyData(ImportGltfContext& ctx,
                       AdobeTokens->rgb,
                       AdobeTokens->raw);
         importTextureTransform(extensions, anisotropyInput);
-        const ImageAsset& anisotropyImageAsset = ctx.usd->images[anisotropyInput.image];
-        anisotropySrcImage.read(anisotropyImageAsset, anisotropySrcImage.channels);
+        // importImage returns -1 when the texture references an invalid/out-of-range source
+        // image, and importTexture propagates that -1 into anisotropyInput.image. Guard before
+        // indexing ctx.usd->images to avoid an out-of-bounds ImageAsset read.
+        if (anisotropyInput.image >= 0) {
+            const ImageAsset& anisotropyImageAsset = ctx.usd->images[anisotropyInput.image];
+            anisotropySrcImage.read(anisotropyImageAsset, anisotropySrcImage.channels);
 
-        if (isSingleValueImage(anisotropySrcImage)) {
-            if (!haveStrength) {
-                anisotropy.strength = anisotropySrcImage.pixels[2];
+            if (isSingleValueImage(anisotropySrcImage)) {
+                if (!haveStrength) {
+                    anisotropy.strength = anisotropySrcImage.pixels[2];
+                }
+
+                float normalized_angle = calculateASMImageRotation(
+                  anisotropySrcImage.pixels[0], anisotropySrcImage.pixels[1], anisotropy.rotation);
+                anisotropy.rotation = normalized_angle;
+            } else {
+                ret = true;
             }
-
-            float normalized_angle = calculateASMImageRotation(
-              anisotropySrcImage.pixels[0], anisotropySrcImage.pixels[1], anisotropy.rotation);
-            anisotropy.rotation = normalized_angle;
-        } else {
-            ret = true;
         }
     }
 

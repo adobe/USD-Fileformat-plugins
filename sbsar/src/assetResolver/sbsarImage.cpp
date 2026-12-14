@@ -15,6 +15,7 @@ governing permissions and limitations under the License.
 #include <assetPath/assetPathParser.h>
 #include <assetResolver/sbsarPackageResolver.h>
 #include <sbsarDebug.h>
+#include <sbsarEngine/engineBackend.h>
 #include <sbsarEngine/sbsarRenderThread.h>
 
 #include <substance/engineid.h>
@@ -35,126 +36,16 @@ governing permissions and limitations under the License.
 PXR_NAMESPACE_USING_DIRECTIVE
 
 namespace {
-
 //! Metadata tokens used to collaborate with the Renderer.
 //! Allow to share the internal pixel buffer with the renderer.
 const PXR_NS::TfToken cTfToken_internalPixelBuffer("internalPixelBuffer");
-
-// Return a tuple composed of :
-// 1. the hydra format
-// 2. a boolean specifying whether it is in the sRGB color space
-std::tuple<PXR_NS::HioFormat, bool>
-getFormatDescription(const std::string& filename, unsigned char pixelFormat, bool isSRGB)
-{
-    if ((pixelFormat & Substance_PF_MASK_RAWFormat) != Substance_PF_RAW) {
-        TF_RUNTIME_ERROR("Unsupported Format (only raw is supported)");
-        return { PXR_NS::HioFormat::HioFormatInvalid, false };
-    }
-
-    auto rawChannels = pixelFormat & Substance_PF_MASK_RAWChannels;
-    auto rawPrecision = pixelFormat & Substance_PF_MASK_RAWPrecision;
-    switch (rawChannels) {
-        case Substance_PF_RGBA:
-        case Substance_PF_RGBx:
-            switch (rawPrecision) {
-                case Substance_PF_16I:
-                    return { PXR_NS::HioFormatUInt16Vec4, isSRGB };
-                case Substance_PF_8I:
-                    return { isSRGB ? PXR_NS::HioFormatUNorm8Vec4srgb : PXR_NS::HioFormatUNorm8Vec4,
-                             isSRGB };
-                case Substance_PF_16F:
-                    return { PXR_NS::HioFormatFloat16Vec4, isSRGB };
-                case Substance_PF_32F:
-                    return { PXR_NS::HioFormatFloat32Vec4, isSRGB };
-                default:
-                    TF_RUNTIME_ERROR("Unsupported bit depth (only 16 or 8 bpp "
-                                     "integer supported)");
-                    return { PXR_NS::HioFormat::HioFormatInvalid, false };
-            }
-
-        case Substance_PF_RGB:
-            switch (rawPrecision) {
-                case Substance_PF_16I:
-                    return { PXR_NS::HioFormatUInt16Vec3, isSRGB };
-                case Substance_PF_8I:
-                    return { isSRGB ? PXR_NS::HioFormatUNorm8Vec3srgb : PXR_NS::HioFormatUNorm8Vec3,
-                             isSRGB };
-                case Substance_PF_16F:
-                    return { PXR_NS::HioFormatFloat16Vec3, isSRGB };
-                case Substance_PF_32F:
-                    return { PXR_NS::HioFormatFloat32Vec3, isSRGB };
-                default:
-                    TF_RUNTIME_ERROR("Unsupported bit depth (only 16 or 8 bpp "
-                                     "integer supported)");
-                    return { PXR_NS::HioFormat::HioFormatInvalid, false };
-            }
-        case Substance_PF_L:
-            switch (rawPrecision) {
-                case Substance_PF_16I:
-                    return { PXR_NS::HioFormatUInt16, isSRGB };
-                case Substance_PF_8I:
-                    return { isSRGB ? PXR_NS::HioFormatUNorm8srgb : PXR_NS::HioFormatUNorm8,
-                             isSRGB };
-                case Substance_PF_16F:
-                    return { PXR_NS::HioFormatFloat16, isSRGB };
-                case Substance_PF_32F:
-                    return { PXR_NS::HioFormatFloat32, isSRGB };
-                default:
-                    TF_RUNTIME_ERROR("Unsupported bit depth (only 16 or 8 bpp "
-                                     "integer supported)");
-                    return { PXR_NS::HioFormat::HioFormatInvalid, false };
-            }
-        default:
-            TF_RUNTIME_ERROR("Unsupported color format");
-            return { PXR_NS::HioFormat::HioFormatInvalid, false };
-    }
-}
-}
-
-uint32_t
-SbsarImage::getBytePerPixel(unsigned char pixelFormat)
-{
-    auto rawChannels = pixelFormat & Substance_PF_MASK_RAWChannels;
-    auto rawPrecision = pixelFormat & Substance_PF_MASK_RAWPrecision;
-
-    uint32_t channelNumber = 0;
-    switch (rawChannels) {
-        case Substance_PF_RGBA:
-        case Substance_PF_RGBx:
-            channelNumber = 4;
-            break;
-        case Substance_PF_RGB:
-            channelNumber = 3;
-            break;
-        case Substance_PF_L:
-            channelNumber = 1;
-            break;
-        default:
-            TF_RUNTIME_ERROR("Unsupported color format");
-    }
-    uint32_t bytePerChannel = 0;
-    switch (rawPrecision) {
-        case Substance_PF_8I:
-            bytePerChannel = 1;
-            break;
-        case Substance_PF_16I:
-        case Substance_PF_16F:
-            bytePerChannel = 2;
-            break;
-        case Substance_PF_32F:
-            bytePerChannel = 4;
-            break;
-        default:
-            TF_RUNTIME_ERROR("Unsupported bit precision");
-    }
-    return channelNumber * bytePerChannel;
 }
 
 SbsarImage::SbsarImage()
   : mFilename()
 {}
 
-SbsarImage::~SbsarImage() {}
+SbsarImage::~SbsarImage() = default;
 
 const std::string&
 SbsarImage::GetFilename() const
@@ -219,7 +110,16 @@ SbsarImage::GetMetadata(const PXR_NS::TfToken& key, PXR_NS::VtValue* value) cons
         *value = VtValue(_GetBuffer());
         return true;
     }
-    return false;
+    if (!mRenderResultImage) {
+        return false;
+    }
+    return adobe::usd::sbsar::getEngineBackend().getExtraMetadata(
+      *mRenderResultImage,
+      key,
+      [this] { return _GetBuffer(); },
+      mFormat == GetFormat(),
+      mIsColorSpaceSRGB,
+      *value);
 }
 
 bool
@@ -237,20 +137,47 @@ SbsarImage::Read(const StorageSpec& storage)
         return false;
     }
 
+    assert(storage.format == GetFormat());
+    if (storage.format != GetFormat()) {
+        TF_RUNTIME_ERROR("format does not match");
+        return false;
+    }
+
+    const char* buffer = _GetBuffer();
+    if (!storage.data || !buffer || storage.width <= 0 || storage.height <= 0 ||
+        mBytePerPixel <= 0) {
+        TF_RUNTIME_ERROR("image storage is invalid");
+        return false;
+    }
+
+    const std::size_t width = static_cast<std::size_t>(storage.width);
+    const std::size_t height = static_cast<std::size_t>(storage.height);
+    const std::size_t bytesPerPixel = static_cast<std::size_t>(mBytePerPixel);
+    if (width > std::numeric_limits<std::size_t>::max() / bytesPerPixel) {
+        TF_RUNTIME_ERROR("image row size exceeds addressable memory");
+        return false;
+    }
+    const std::size_t rowSize = width * bytesPerPixel;
+    if (height > std::numeric_limits<std::size_t>::max() / rowSize) {
+        TF_RUNTIME_ERROR("image size exceeds addressable memory");
+        return false;
+    }
+    const std::size_t imageSize = height * rowSize;
+
 // Storm does not seems to support 16 bits integer inputs
 #ifdef FIX_STORM_16BIT
     if (mFormat == PXR_NS::HioFormatUInt16Vec4 || mFormat == PXR_NS::HioFormatUInt16Vec3 ||
         mFormat == PXR_NS::HioFormatUInt16) {
         uint8_t* dstData = reinterpret_cast<uint8_t*>(storage.data);
-        const uint16_t* srcData = reinterpret_cast<const uint16_t*>(_GetBuffer());
-        const int channel_nb = mBytePerPixel / 2;
-        for (int i = 0; i < storage.height; ++i) {
-            int i_prim = storage.flipped ? storage.height - 1 - i : i;
-            for (int j = 0; j < storage.width * channel_nb; ++j) {
-
-                float f = static_cast<float>(srcData[j + i_prim * storage.width * channel_nb]) /
+        const uint16_t* srcData = reinterpret_cast<const uint16_t*>(buffer);
+        const std::size_t channelCount = bytesPerPixel / sizeof(uint16_t);
+        const std::size_t rowChannelCount = width * channelCount;
+        for (std::size_t row = 0; row < height; ++row) {
+            const std::size_t sourceRow = storage.flipped ? height - 1 - row : row;
+            for (std::size_t column = 0; column < rowChannelCount; ++column) {
+                float f = static_cast<float>(srcData[column + sourceRow * rowChannelCount]) /
                           std::numeric_limits<uint16_t>::max();
-                dstData[j + i * storage.width * channel_nb] =
+                dstData[column + row * rowChannelCount] =
                   static_cast<uint8_t>(std::round(std::numeric_limits<uint8_t>::max() * f));
             }
         }
@@ -258,23 +185,15 @@ SbsarImage::Read(const StorageSpec& storage)
     }
 #endif
 
-    assert(storage.format == GetFormat());
-    if (storage.format != GetFormat()) {
-        TF_RUNTIME_ERROR("format does not match");
-        return false;
-    }
-
     if (storage.flipped) {
         // copy line by line in a reverse order
         uint8_t* dstData = reinterpret_cast<uint8_t*>(storage.data);
-        const uint8_t* srcData = reinterpret_cast<const uint8_t*>(_GetBuffer());
-        for (int i = 0; i < storage.height; ++i) {
-            memcpy(dstData + i * storage.width * mBytePerPixel,
-                   srcData + (storage.height - 1 - i) * storage.width * mBytePerPixel,
-                   storage.width * mBytePerPixel);
+        const uint8_t* srcData = reinterpret_cast<const uint8_t*>(buffer);
+        for (std::size_t row = 0; row < height; ++row) {
+            memcpy(dstData + row * rowSize, srcData + (height - 1 - row) * rowSize, rowSize);
         }
     } else {
-        memcpy(storage.data, _GetBuffer(), storage.height * storage.width * mBytePerPixel);
+        memcpy(storage.data, buffer, imageSize);
     }
 
     return true;
@@ -336,24 +255,14 @@ SbsarImage::_OpenForReading(const std::string& filename,
         return false;
     }
 
-    unsigned char pixelFormat = _GetPixelFormat();
-    const bool isSRGB = [&]() -> bool {
-        switch (sourceColorSpace) {
-            case HioImage::SourceColorSpace::Auto:
-                return (pixelFormat & Substance_PF_sRGB) != 0;
-            case HioImage::SourceColorSpace::SRGB:
-                return true;
-            case HioImage::SourceColorSpace::Raw:
-                return false;
-            default:
-                TF_RUNTIME_ERROR("Unsupported color space");
-                return false;
-        };
-    }();
-    // Retrieve format, srgb, and byte per pixel values
-    std::tie(mFormat, mIsColorSpaceSRGB) =
-      getFormatDescription(filename, _GetPixelFormat(), isSRGB);
-    mBytePerPixel = getBytePerPixel(_GetPixelFormat());
+    adobe::usd::sbsar::EngineImageDescriptor descriptor;
+    if (!adobe::usd::sbsar::getEngineBackend().describeResult(
+          *mRenderResultImage, sourceColorSpace, filename, descriptor, mOwnedBuffer)) {
+        return false;
+    }
+    mFormat = descriptor.format;
+    mIsColorSpaceSRGB = descriptor.isColorSpaceSRGB;
+    mBytePerPixel = descriptor.bytePerPixel;
     return true;
 }
 
@@ -368,13 +277,7 @@ SbsarImage::_OpenForWriting(const std::string& /*filename*/)
 const char*
 SbsarImage::_GetBuffer() const
 {
-    return reinterpret_cast<const char*>(mRenderResultImage->getTexture().buffer);
-}
-
-unsigned char
-SbsarImage::_GetPixelFormat() const
-{
-    return mRenderResultImage->getTexture().pixelFormat;
+    return adobe::usd::sbsar::getEngineBackend().getResultBuffer(*mRenderResultImage, mOwnedBuffer);
 }
 
 TF_REGISTRY_FUNCTION(TfType)

@@ -8,6 +8,7 @@ endif()
 add_library(${TARGET_NAME} SHARED
     "src/buffer.cpp"
     "include/serialization/api.h"
+    "include/serialization/boundsCheck.h"
     "include/serialization/buffer.h"
 )
 

@@ -51,6 +51,7 @@ set(_UTILS_HEADERS
     "materials.h"
     "naming.h"
     "neuralAssetsHelper.h"
+    "pathUtils.h"
     "resolver.h"
     "sdfMaterialUtils.h"
     "sdfUtils.h"
@@ -126,6 +127,7 @@ PUBLIC
     usdUtils
     usdVol
     hio
+    work
     arch
     ZLIB::ZLIB
 )
@@ -138,28 +140,16 @@ if (USD_FILEFORMATS_ENABLE_PLY OR USD_FILEFORMATS_ENABLE_SPZ)
 endif()
 
 if(USD_FILEFORMATS_BUILD_TESTS)
-    # Test-only helper (assertion utilities, openAssetStage, etc.). It is kept in a
-    # separate STATIC library rather than being folded into the SHARED fileformatUtils
-    # runtime library on purpose: GTest is statically linked, and embedding it in the
-    # shared library *and* in every test executable made GoogleTest's global flag
-    # objects be duplicated across modules and destroyed twice during static teardown
-    # ("double free or corruption (fasttop)" on Linux). Linking GTest only into the
-    # static helper (and the test executables) keeps a single set of those globals.
-    add_library(fileformatUtilsTest STATIC
-        "include/fileformatutils/test.h"
-        "src/test.cpp"
+    target_sources(fileformatUtils
+        PRIVATE
+            "include/fileformatutils/test.h"
+            "src/test.cpp"
     )
-    usd_plugin_compile_config(fileformatUtilsTest)
-    target_include_directories(fileformatUtilsTest
+    target_link_libraries(fileformatUtils
         PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            GTest::gtest # should separate usdutils-runtime part and usdutils-test part
     )
-    target_link_libraries(fileformatUtilsTest
-        PUBLIC
-            fileformatUtils
-            GTest::gtest
-    )
-
+    
     add_subdirectory(tests)
 endif()
 

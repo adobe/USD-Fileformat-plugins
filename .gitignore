@@ -35,6 +35,7 @@
 
 # Build artifacts
 /build/
+/CMakeUserPresets.json
 
 # Python
 **/.venv*
@@ -56,6 +57,10 @@ test/output
 test/assets/**/*
 test/refs
 test/test_output.txt
+
+# Additional test ignores
+test/sanity_test_output
+test/texture_test_output
 
 # macOS system files
 .DS_Store

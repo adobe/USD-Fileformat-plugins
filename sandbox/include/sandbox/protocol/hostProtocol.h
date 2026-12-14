@@ -13,13 +13,13 @@ governing permissions and limitations under the License.
 #pragma once
 
 #include <sandbox/api.h>
+#include <sandbox/hardening/hardening.h>
 #include <sandbox/protocol/messages.h>
 #include <sandbox/protocol/protocolBase.h>
 
 #include <ipc/pipe.h>
 #include <ipc/process.h>
 
-#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -103,16 +103,15 @@ public:
      * @param resolvedPath Path to the asset being converted.
      * @param unsafePluginRoot Root directory for unsafe plugins.
      * @param isExport True if this is an export operation.
-     * @param preExecHook Optional hook called in the child (POSIX only) before exec.
-     * @param commandPrefix Optional prefix for the command (e.g. "sandbox-exec -p ...").
+     * @param hardening Platform launch hardening (command prefix / pre-exec hook / curated
+     *                  environment) built by hardening::BuildLaunchHardening.
      * @return true if the process was launched successfully.
      */
     bool LaunchProcess(const std::string& processPath,
                        const std::string& resolvedPath,
                        const std::string& unsafePluginRoot,
                        bool isExport,
-                       ipc::Process::PosixPreExecHook preExecHook = nullptr,
-                       const std::string& commandPrefix = "");
+                       const hardening::LaunchHardening& hardening);
 
     /// Send file format arguments to the sandbox process.
     bool SendFileFormatArgs(const std::map<std::string, std::string>& fileFormatArgs);
@@ -134,11 +133,11 @@ public:
      * Allocate shared memory without announcing it to the worker. Valid from state SizeReceived
      * (import) or ArgsSent (export). Transitions to ShmCreated.
      *
-     * @param shmNamePrefix Platform-specific prefix for the shared memory name.
      * @param dataSize Size in bytes of the shared memory to allocate.
+     *
      * @return true if shared memory was created successfully.
      */
-    bool CreateSharedMemory(const std::string& shmNamePrefix, size_t dataSize);
+    bool CreateSharedMemory(size_t dataSize);
 
     /**
      * Send the stored shared memory name/size to the worker. Valid from state ShmCreated.
@@ -153,11 +152,11 @@ public:
      * Equivalent to CreateSharedMemory + AnnounceSharedMemory. Valid from state SizeReceived.
      * On export, use CreateSharedMemory -> write payload -> AnnounceSharedMemory instead.
      *
-     * @param shmNamePrefix Platform-specific prefix for the shared memory name.
      * @param dataSize Size in bytes of the shared memory to allocate.
+     *
      * @return true if shared memory was created and info sent successfully.
      */
-    bool InitializeSharedMemory(const std::string& shmNamePrefix, size_t dataSize);
+    bool InitializeSharedMemory(size_t dataSize);
 
     /// Wait for the sandbox process to finish and return success/failure.
     bool WaitForCompletion();
@@ -176,8 +175,6 @@ private:
 
     std::string _shmName;
     size_t _shmSize = 0;
-
-    static std::atomic<unsigned int> sInstanceCount;
 };
 
 } // namespace adobe::usd::sandbox

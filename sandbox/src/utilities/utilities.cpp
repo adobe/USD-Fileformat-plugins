@@ -57,6 +57,19 @@ getExecutableDirectory()
 std::string
 NormalizePath(const std::string& path)
 {
+    // A package-relative path's packaged portion may contain literal '[' or ']' (e.g. from
+    // embedded JSON params), backslash-escaped there by ArJoinPackageRelativePath. A global
+    // backslash-to-slash replace would corrupt that escaping, so the outer (real filesystem)
+    // portion is normalized separately -- but only when both halves are non-empty:
+    // ArJoinPackageRelativePath returns an empty half unwrapped (no brackets), so splitting a
+    // malformed path like "[foo]" or "pkg[]" and rejoining would silently drop its brackets.
+    if (ArIsPackageRelativePath(path)) {
+        auto [outerPath, innerPath] = ArSplitPackageRelativePathOuter(path);
+        if (!outerPath.empty() && !innerPath.empty()) {
+            std::replace(outerPath.begin(), outerPath.end(), '\\', '/');
+            return ArJoinPackageRelativePath(outerPath, innerPath);
+        }
+    }
     std::string normalizedPath = path;
     std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
     return normalizedPath;
@@ -65,13 +78,15 @@ NormalizePath(const std::string& path)
 std::unordered_map<std::string, std::string>
 FindAssetPaths(SdfLayerRefPtr layer)
 {
-    return FindAndModifyAssetPaths(layer, [](const std::string&, std::string&) { return false; });
+    return FindAndModifyAssetPaths(
+      layer, [](const std::string&, const std::string&, std::string&) { return false; });
 }
 
 std::unordered_map<std::string, std::string>
 FindAndModifyAssetPaths(
   SdfLayerRefPtr layerToModify,
-  const std::function<bool(const std::string&, std::string&)>& createNewAssetName)
+  const std::function<bool(const std::string&, const std::string&, std::string&)>&
+    createNewAssetName)
 {
     return FindAndModifyAssetPaths(layerToModify, createNewAssetName, *layerToModify);
 }
@@ -79,7 +94,8 @@ FindAndModifyAssetPaths(
 std::unordered_map<std::string, std::string>
 FindAndModifyAssetPaths(
   SdfLayerRefPtr layerToModify,
-  const std::function<bool(const std::string&, std::string&)>& createNewAssetName,
+  const std::function<bool(const std::string&, const std::string&, std::string&)>&
+    createNewAssetName,
   const SdfLayer& layerForResolvingAssets)
 {
     // First element is the authored asset path for referencing the texture, while the second is
@@ -122,7 +138,8 @@ FindAndModifyAssetPaths(
             auto [it, inserted] =
               decisionByAuthoredPath.try_emplace(assetPath, false, std::string());
             if (inserted) {
-                it->second.first = createNewAssetName(assetPath, it->second.second);
+                it->second.first =
+                  createNewAssetName(assetPath, resolvedAssetPath, it->second.second);
             }
             const auto& [shouldRewrite, newAssetName] = it->second;
 
@@ -158,13 +175,24 @@ FindAndModifyAssetPaths(
 }
 
 std::unordered_map<std::string, std::shared_ptr<PXR_NS::ArAsset>>
-GetArAssets(const std::unordered_map<std::string, std::string>& assets)
+GetArAssets(
+  const std::unordered_map<std::string, std::string>& assets,
+  const std::unordered_map<std::string, std::shared_ptr<PXR_NS::ArAsset>>& precomputedAssets)
 {
     // Pair of asset path and asset data
     std::unordered_map<std::string, std::shared_ptr<PXR_NS::ArAsset>> arAssets;
     arAssets.reserve(assets.size());
 
     for (const auto& [authoredPath, resolvedPath] : assets) {
+        // Assets we produced ahead of time because the resolver can't serve them (procedural
+        // textures): use directly, skipping the OpenAsset below.
+        if (auto it = precomputedAssets.find(authoredPath); it != precomputedAssets.end()) {
+            TF_DEBUG_MSG(
+              FILE_FORMAT_SANDBOXPROXY, "Found asset (precomputed): %s\n", authoredPath.c_str());
+            arAssets[authoredPath] = it->second;
+            continue;
+        }
+
         if (authoredPath == resolvedPath) {
             TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY, "Found asset: %s\n", authoredPath.c_str());
         } else {

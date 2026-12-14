@@ -415,9 +415,9 @@ ShaderRegistry::ShaderRegistry()
         { TfToken("inputs:st"), SdfValueTypeNames->Float2 },
         { TfToken("inputs:wrapS"), SdfValueTypeNames->String },
         { TfToken("inputs:wrapT"), SdfValueTypeNames->String },
-        { TfToken("inputs:fallback"), SdfValueTypeNames->Float4 },
-        { TfToken("inputs:scale"), SdfValueTypeNames->Float4 },
-        { TfToken("inputs:bias"), SdfValueTypeNames->Float4 }
+        { TfToken("inputs:fallback"), SdfValueTypeNames->Color4f },
+        { TfToken("inputs:scale"), SdfValueTypeNames->Color4f },
+        { TfToken("inputs:bias"), SdfValueTypeNames->Color4f }
     }, {
         { TfToken("outputs:r"), SdfValueTypeNames->Float },
         { TfToken("outputs:g"), SdfValueTypeNames->Float },
@@ -627,7 +627,8 @@ ShaderRegistry::ShaderRegistry()
     };
 
     // Initialize asmInputRemapping
-    // XXX This is incomplete
+    // combineNormalAndHeight and scatter are bool flags written as shader constants; they need no
+    // entry.
     m_asmInputRemapping = {
         { AsmTokens->absorptionColor, { AsmTokens->absorptionColor, SdfValueTypeNames->Color3f } },
         { AsmTokens->absorptionDistance, { AsmTokens->absorptionDistance, SdfValueTypeNames->Float } },
@@ -638,6 +639,7 @@ ShaderRegistry::ShaderRegistry()
         { AsmTokens->coatColor, { AsmTokens->coatColor, SdfValueTypeNames->Color3f } },
         { AsmTokens->coatIOR, { AsmTokens->coatIOR, SdfValueTypeNames->Float } },
         { AsmTokens->coatNormal, { AsmTokens->coatNormal, SdfValueTypeNames->Normal3f } },
+        { AsmTokens->coatNormalScale, { AsmTokens->coatNormalScale, SdfValueTypeNames->Float } },
         { AsmTokens->coatOpacity, { AsmTokens->coatOpacity, SdfValueTypeNames->Float } },
         { AsmTokens->coatRoughness, { AsmTokens->coatRoughness, SdfValueTypeNames->Float } },
         { AsmTokens->coatSpecularLevel, { AsmTokens->coatSpecularLevel, SdfValueTypeNames->Float } },
@@ -645,6 +647,7 @@ ShaderRegistry::ShaderRegistry()
         { AsmTokens->emissiveIntensity, { AsmTokens->emissiveIntensity, SdfValueTypeNames->Float } },
         { AsmTokens->emissive, { AsmTokens->emissive, SdfValueTypeNames->Color3f } },
         { AsmTokens->height, { AsmTokens->height, SdfValueTypeNames->Float } },
+        { AsmTokens->heightLevel, { AsmTokens->heightLevel, SdfValueTypeNames->Float } },
         { AsmTokens->heightScale, { AsmTokens->heightScale, SdfValueTypeNames->Float } },
         { AsmTokens->IOR, { AsmTokens->IOR, SdfValueTypeNames->Float } },
         { AsmTokens->metallic, { AsmTokens->metallic, SdfValueTypeNames->Float } },
@@ -655,6 +658,8 @@ ShaderRegistry::ShaderRegistry()
         { AsmTokens->scatteringColor, { AsmTokens->scatteringColor, SdfValueTypeNames->Color3f } },
         { AsmTokens->scatteringDistance, { AsmTokens->scatteringDistance, SdfValueTypeNames->Float } },
         { AsmTokens->scatteringDistanceScale, { AsmTokens->scatteringDistanceScale, SdfValueTypeNames->Float3 } },
+        { AsmTokens->scatteringRayleigh, { AsmTokens->scatteringRayleigh, SdfValueTypeNames->Float } },
+        { AsmTokens->scatteringRedShift, { AsmTokens->scatteringRedShift, SdfValueTypeNames->Float } },
         { AsmTokens->sheenColor, { AsmTokens->sheenColor, SdfValueTypeNames->Color3f } },
         { AsmTokens->sheenOpacity, { AsmTokens->sheenOpacity, SdfValueTypeNames->Float } },
         { AsmTokens->sheenRoughness, { AsmTokens->sheenRoughness, SdfValueTypeNames->Float } },
@@ -662,6 +667,7 @@ ShaderRegistry::ShaderRegistry()
         { AsmTokens->specularLevel, { AsmTokens->specularLevel, SdfValueTypeNames->Float } },
         { AsmTokens->translucency, { AsmTokens->translucency, SdfValueTypeNames->Float } },
         { AsmTokens->volumeThickness, { AsmTokens->volumeThickness, SdfValueTypeNames->Float } },
+        { AsmTokens->volumeThicknessScale, { AsmTokens->volumeThicknessScale, SdfValueTypeNames->Float } },
     };
 
     // Initialize openPbrInputRemapping

@@ -12,6 +12,8 @@ governing permissions and limitations under the License.
 
 #include <ipc/sharedMemory.h>
 
+#include <serialization/boundsCheck.h>
+
 #include <pxr/base/tf/diagnostic.h>
 
 #include <cstring>
@@ -31,8 +33,7 @@ SharedMemory::Read(size_t offset, void* buffer, size_t size)
         TF_WARN("IPC: Shared memory not mapped in SharedMemory::Read");
         return false;
     }
-    // Overflow-safe: offset + size can wrap size_t for hostile/buggy values.
-    if (offset > _size || size > _size - offset) {
+    if (!serialization::IsValidRange(offset, size, _size)) {
         TF_WARN("IPC: Read of %zu bytes at offset %zu exceeds shared memory size %zu",
                 size,
                 offset,
@@ -50,7 +51,7 @@ SharedMemory::Read(size_t offset, std::ostream& stream, size_t size)
         TF_WARN("IPC: Shared memory not mapped in SharedMemory::Read (stream)");
         return false;
     }
-    if (offset > _size || size > _size - offset) {
+    if (!serialization::IsValidRange(offset, size, _size)) {
         TF_WARN("IPC: Read of %zu bytes at offset %zu exceeds shared memory size %zu",
                 size,
                 offset,
@@ -72,7 +73,7 @@ SharedMemory::Write(const void* buffer, size_t size, size_t offset)
         TF_WARN("IPC: Shared memory not mapped in SharedMemory::Write");
         return false;
     }
-    if (offset > _size || size > _size - offset) {
+    if (!serialization::IsValidRange(offset, size, _size)) {
         TF_WARN("IPC: Write of %zu bytes at offset %zu exceeds shared memory size %zu",
                 size,
                 offset,

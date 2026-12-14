@@ -42,9 +42,7 @@ that may vary based on the build environment. The following placeholders are use
 @TEMP_DIR@: A temporary dir on MacOS that the sandbox can access for scratch work
 
 Each of these must be replaced by a rule or a list of rules, where each rule is:
-  (subpath \\\"PATH\\\")
-When copied to the command line, it will be escaped as such:
-  (subpath \"PATH\")
+  (subpath "PATH")
 
 The allowed path must be an absolute path, and must be normalized to remove any "..".
 
@@ -52,25 +50,25 @@ LIBRARY_PATHS may be a single path or a list of paths, depending on if all the l
 single directory, or scattered across multiple directories (likely to occur if being found with
 LD_LIBRARY_PATH). If it is multiple paths, each must have its own rule.
 
-Note: since this string is being used in a sandbox-exec command, it must be escaped properly. So
-even though it's a string literal, each double quote must be escaped with a backslash.
+Note: the profile is passed to sandbox-exec as its own argv token (see hardeningMac.cpp), so its
+double quotes are plain — they are not escaped for a shell or re-parsed.
 */
 const std::string sandboxProfileTemplate = R"((version 1)
 (deny default)
 (debug allow)
 
-; Allow process execution, execvp else error 71 is thrown
+; Allow process execution; without it, sandbox-exec's exec of the worker is denied and it exits 71
 (allow process-exec)
 (allow sysctl-read)
 (allow ipc-posix-shm-read*)
 (allow ipc-posix-shm-write*)
 
 (allow file-read*
-  (literal \"/\")
+  (literal "/")
 )
 
 (allow file-read-metadata
-  (subpath \"/Users\")
+  (subpath "/Users")
 )
 
 ; Allow read and write access to the current working directory
@@ -89,9 +87,9 @@ const std::string sandboxProfileTemplate = R"((version 1)
 @LIBRARY_PATHS@
 )
 
-; Allow sandbox to access internationalization
+; Allow sandbox to access internationalization data (needed by some third-party SDKs)
 (allow file-read*
-  (subpath \"/usr/share/i18n\")
+  (subpath "/usr/share/i18n")
 )
 
 )";
@@ -132,8 +130,30 @@ createSandboxProfilePath(const std::string& pathStr,
 }
 
 /*
+ * Escape a path for use inside a sandbox profile string literal. Backslash and double-quote are the
+ * only characters that can break out of a "..." string: an unescaped " terminates it early (letting
+ * a crafted path inject profile directives), and an unescaped \ starts an escape sequence (a
+ * trailing one would consume the closing "). Prefixing each with a backslash keeps them literal;
+ * sandbox-exec un-escapes \\ and \" back to \ and ", so path matching is unchanged. Spaces need no
+ * escaping — the surrounding quotes cover them.
+ */
+std::string
+escapeForSandboxProfile(const std::string& path)
+{
+    std::string escaped;
+    escaped.reserve(path.size());
+    for (char c : path) {
+        if (c == '\\' || c == '"') {
+            escaped.push_back('\\');
+        }
+        escaped.push_back(c);
+    }
+    return escaped;
+}
+
+/*
  * Convert a path into a rule. A rule is:
- *   (subpath \\\"" + ALLOWED_PATH + "\\\")
+ *   (subpath "ALLOWED_PATH")
  *
  * path: the path to convert into a rule
  * executableDirectory: the directory that the executable is in
@@ -144,17 +164,17 @@ std::string
 convertPathToRule(const std::filesystem::path& path,
                   const std::filesystem::path& executableDirectory)
 {
-    // Escape the double quotes. Since the command is executed, the string itself must contain
-    // escape characters. For the string to contain \" it must be written as \\ and \"
-    // The path is not escaped, because it is in quotes
+    // The profile is passed to sandbox-exec as its own argv token (not through a shell), so the
+    // quotes are plain. The path is escaped for the sandbox profile string literal so a backslash
+    // or quote in it can't break out of the surrounding quotes.
     std::filesystem::path absoluteNormalizedPath =
       createSandboxProfilePath(path, executableDirectory);
-    return "  (subpath \\\"" + absoluteNormalizedPath.string() + "\\\")\n";
+    return "  (subpath \"" + escapeForSandboxProfile(absoluteNormalizedPath.string()) + "\")\n";
 }
 
 /*
  * Convert a list of paths into a list of rules. Each rule is:
- *   (subpath \\\"" + ALLOWED_PATH + "\\\")
+ *   (subpath "ALLOWED_PATH")
  *
  * paths: the list of paths to convert into rules
  * executableDirectory: the directory that the executable is in

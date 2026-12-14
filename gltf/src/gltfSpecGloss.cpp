@@ -20,6 +20,8 @@ governing permissions and limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 using namespace PXR_NS;
 
@@ -124,14 +126,146 @@ _genImageName(const std::string& basename, int image1, int image2)
     return basename + "-" + _toHexString(image1) + "-" + _toHexString(image2);
 }
 
-// This function expects one of the diffuse or specular images to be non empty and if both are
-// present, they should be the same size. It computes the new diffuse and metallic-roughness images
-// using the specular-glossiness to metallic-roughness conversion function for each pixel.
+// Returns a suffix identifying a factor exactly, by the bits of its components, for the names of
+// generated images, which have the factors baked in. tag distinguishes the factors of a name. The
+// default unit factor has no suffix, which keeps the names of the most common conversions short.
+std::string
+_factorSuffix(const char* tag, const GfVec4f& factor)
+{
+    if (factor == GfVec4f(1.0f)) {
+        return std::string();
+    }
+    std::string suffix = std::string("-") + tag;
+    for (size_t i = 0; i < 4; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &factor[i], sizeof(bits));
+        suffix += (i == 0 ? "" : "_") + _toHexString(bits);
+    }
+    return suffix;
+}
+
+// Maps a texture wrap mode token to the matching resampling wrap mode. glTF textures repeat by
+// default.
+ImageWrap
+_imageWrap(const TfToken& wrap)
+{
+    if (wrap == AdobeTokens->clamp) {
+        return ImageWrap::Clamp;
+    }
+    if (wrap == AdobeTokens->mirror) {
+        return ImageWrap::Mirror;
+    }
+    return ImageWrap::Repeat;
+}
+
+// Makes input, a copy of a source texture input, read the given channel of a generated image. The
+// texture coordinate set, wrap modes and transform of the source are kept, as the generated image
+// is laid out like its source. The scale and bias are reset, as the factors are baked into the
+// generated image.
 void
+_setGeneratedImage(Input& input, int imageIndex, const TfToken& channel, const TfToken& colorspace)
+{
+    input.image = imageIndex;
+    input.value = VtValue();
+    input.channel = channel;
+    input.colorspace = colorspace;
+    input.scale = kDefaultTexScale;
+    input.bias = kDefaultTexBias;
+}
+
+// Converts the rgb channels of an sRGB encoded image to linear space, in place, and multiplies
+// them by the rgb components of factor, a linear space RGBA multiplier such as the glTF
+// diffuseFactor, or the specularFactor with the glossinessFactor in alpha. The alpha channel, if
+// any, is multiplied by the alpha factor without color space conversion, since opacity and
+// glossiness are linear. Any further channels are left untouched.
+void
+_linearizeAndScale(Image& image, const GfVec4f& factor)
+{
+    const size_t numPixels = static_cast<size_t>(image.width) * image.height;
+    const int channels = image.channels;
+    float* pixel = image.pixels.data();
+    for (size_t i = 0; i < numPixels; ++i, pixel += channels) {
+        pixel[0] = srgbToLinear(pixel[0]) * factor[0];
+        pixel[1] = srgbToLinear(pixel[1]) * factor[1];
+        pixel[2] = srgbToLinear(pixel[2]) * factor[2];
+        if (channels >= 4) {
+            pixel[3] *= factor[3];
+        }
+    }
+}
+
+// Applies the specular-glossiness to metallic-roughness conversion to numPixels pixels. The
+// diffuse and specular sources are in linear space, already scaled by their factors, and a source
+// step of 0 repeats a single constant value. Either destination may be null to skip it; the
+// opacity source is only read when writing the diffuse destination. Results are converted back to
+// sRGB as they are written, since unlike the sources they are never resampled.
+void
+_convertPixelsToMetallicRoughness(size_t numPixels,
+                                  const float* diffuseSrc,
+                                  int diffuseSrcStep,
+                                  const float* opacitySrc,
+                                  int opacitySrcStep,
+                                  const float* specularSrc,
+                                  int specularSrcStep,
+                                  float* diffuseDst,
+                                  int diffuseDstChannels,
+                                  float* mrDst,
+                                  bool& hasTransparency)
+{
+    for (size_t i = 0; i < numPixels; ++i) {
+        float diffuseResult[3];
+        float metallic;
+        _convertToMetallicRoughness(diffuseSrc, specularSrc, diffuseResult, &metallic);
+
+        if (diffuseDst) {
+            // convert diffuse back to sRGB
+            diffuseDst[0] = linearToSRGB(diffuseResult[0]);
+            diffuseDst[1] = linearToSRGB(diffuseResult[1]);
+            diffuseDst[2] = linearToSRGB(diffuseResult[2]);
+            if (*opacitySrc < 1.0f)
+                hasTransparency = true;
+            if (diffuseDstChannels == 4)
+                diffuseDst[3] = *opacitySrc; // preserve opacity
+            diffuseDst += diffuseDstChannels;
+        }
+        if (mrDst) {
+            // The alpha channel of specularSrc contains glossiness, convert it to roughness and
+            // assign to green channel. Assign metallic to the blue channel. Yes, we do need to
+            // convert metallic from linear to srgb.
+            mrDst[0] = 0.0f;
+            mrDst[1] = 1.0f - specularSrc[3];
+            mrDst[2] = linearToSRGB(metallic);
+            mrDst += 3;
+        }
+
+        diffuseSrc += diffuseSrcStep;
+        opacitySrc += opacitySrcStep;
+        specularSrc += specularSrcStep;
+    }
+}
+
+// Computes the new diffuse and metallic-roughness images from the specular-glossiness inputs.
+// At least one of the diffuse or specular images must be non empty. The new diffuse image has the
+// size of the diffuse source and the metallic-roughness image has the size of the specular source
+// (or both have the size of the only source present). Diffuse and specular texels are paired by
+// their normalized texture coordinates, so when both sources are present with different sizes,
+// each one is resampled to the size of the other, with its own wrap modes, to compute the result
+// at that size.
+// The source images are modified: they are linearized and scaled by the factors.
+// The factors are the linear space KHR_materials_pbrSpecularGlossiness material factors:
+// diffuseFactor is the RGBA diffuseFactor, and specularGlossFactor holds the specularFactor in rgb
+// and the glossinessFactor in alpha. Each factor multiplies its image, or replaces it if absent,
+// so the alpha factors scale the opacity and glossiness of an image with an alpha channel, and
+// provide them for an image without one.
+bool
 _convertSpecularGlossToMetalicRough(Image& diffuseSrcImage,       // image is in srgb space
-                                    GfVec4f& diffuseFactor,       // factors are in linear space
-                                    Image& specularSrcImage,      // image is in srgb space
-                                    GfVec4f& specularGlossFactor, // factors are in linear space
+                                    const GfVec4f& diffuseFactor, // factors are linear
+                                    ImageWrap diffuseWrapS,
+                                    ImageWrap diffuseWrapT,
+                                    Image& specularSrcImage,            // image is in srgb space
+                                    const GfVec4f& specularGlossFactor, // factors are linear
+                                    ImageWrap specularWrapS,
+                                    ImageWrap specularWrapT,
                                     Image& diffuseDstImage,
                                     Image& mrDstImage,
                                     bool& hasTransparency)
@@ -140,97 +274,114 @@ _convertSpecularGlossToMetalicRough(Image& diffuseSrcImage,       // image is in
     const bool hasSpecularTexture = !specularSrcImage.isEmpty();
 
     if (!hasDiffuseTexture && !hasSpecularTexture) {
-        TF_CODING_ERROR("Expecting one diffuse or specular images to be non empty");
-        return;
+        return false;
     }
 
-    // check the texture sizes match
-    if (hasDiffuseTexture && hasSpecularTexture &&
-        (diffuseSrcImage.width != specularSrcImage.width ||
-         diffuseSrcImage.height != specularSrcImage.height)) {
-        TF_CODING_ERROR("Diffuse and specular textures are expected to be the same size");
-        return;
-    }
+    if (hasDiffuseTexture)
+        _linearizeAndScale(diffuseSrcImage, diffuseFactor);
+    if (hasSpecularTexture)
+        _linearizeAndScale(specularSrcImage, specularGlossFactor);
 
-    const int width = hasDiffuseTexture ? diffuseSrcImage.width : specularSrcImage.width;
-    const int height = hasDiffuseTexture ? diffuseSrcImage.height : specularSrcImage.height;
+    const Image& diffuseGrid = hasDiffuseTexture ? diffuseSrcImage : specularSrcImage;
+    const Image& mrGrid = hasSpecularTexture ? specularSrcImage : diffuseSrcImage;
 
-    const bool srcHasAlpha = diffuseSrcImage.channels == 4;
+    const bool srcHasAlpha = hasDiffuseTexture && diffuseSrcImage.channels == 4;
 
     // If there is constant unit opactiy, we only need 3 channels for the diffuse dst image
-    bool dstHasAlpha = srcHasAlpha || diffuseFactor[3] != 1.0f;
+    const bool dstHasAlpha = srcHasAlpha || diffuseFactor[3] != 1.0f;
     const int dstImageChannels = dstHasAlpha ? 4 : 3;
 
-    diffuseDstImage.allocate(width, height, dstImageChannels);
-    mrDstImage.allocate(width, height, 3);
+    if (!diffuseDstImage.allocate(diffuseGrid.width, diffuseGrid.height, dstImageChannels) ||
+        !mrDstImage.allocate(mrGrid.width, mrGrid.height, 3)) {
+        return false;
+    }
 
-    // Get pointers to the src and dest pixels
-
-    float* diffuseSrc = hasDiffuseTexture ? diffuseSrcImage.pixels.data() : diffuseFactor.data();
+    // Get pointers to the src pixels. Missing textures are replaced by their constant factor, and
+    // a missing opacity channel by the constant opacity factor, with a step of 0.
+    const float* diffuseSrc =
+      hasDiffuseTexture ? diffuseSrcImage.pixels.data() : diffuseFactor.data();
     const int diffuseSrcStep = hasDiffuseTexture ? diffuseSrcImage.channels : 0;
-
-    // if there is const opacity, we set the src opacity pointer to a single value
-    // and set the src opacity step to 0
-    float constOpacityValue = diffuseFactor[3];
-    float* opacitySrc = srcHasAlpha ? diffuseSrc + 3 : &constOpacityValue;
-    const int opacitySrcStep = srcHasAlpha ? 4 : 0;
-
-    float* specularSrc =
+    const float constOpacityValue = diffuseFactor[3];
+    const float* opacitySrc = srcHasAlpha ? diffuseSrc + 3 : &constOpacityValue;
+    const int opacitySrcStep = srcHasAlpha ? diffuseSrcImage.channels : 0;
+    const float* specularSrc =
       hasSpecularTexture ? specularSrcImage.pixels.data() : specularGlossFactor.data();
-    const int specularSrcStep = hasSpecularTexture ? 4 : 0;
-
-    float* diffuseDst = diffuseDstImage.pixels.data();
-    const int diffuseDstStep = dstImageChannels;
-
-    float* opacityDst = dstHasAlpha ? diffuseDst + 3 : &constOpacityValue;
-    const int opacityDstStep = dstHasAlpha ? 4 : 0;
-
-    float* mrDst = mrDstImage.pixels.data();
+    const int specularSrcStep = hasSpecularTexture ? specularSrcImage.channels : 0;
 
     hasTransparency = false;
 
-    const unsigned int numPixels = width * height;
-    for (unsigned int i = 0; i < numPixels; ++i) {
-        if (hasDiffuseTexture) {
-            diffuseSrc[0] = srgbToLinear(diffuseSrc[0]) * diffuseFactor[0];
-            diffuseSrc[1] = srgbToLinear(diffuseSrc[1]) * diffuseFactor[1];
-            diffuseSrc[2] = srgbToLinear(diffuseSrc[2]) * diffuseFactor[2];
-        }
-        if (hasSpecularTexture) {
-            specularSrc[0] = srgbToLinear(specularSrc[0]) * specularGlossFactor[0];
-            specularSrc[1] = srgbToLinear(specularSrc[1]) * specularGlossFactor[1];
-            specularSrc[2] = srgbToLinear(specularSrc[2]) * specularGlossFactor[2];
-        }
-
-        float diffuseResult[3];
-        float metallic;
-        _convertToMetallicRoughness(diffuseSrc, specularSrc, diffuseResult, &metallic);
-
-        // convert diffuse and metallic back to sRGB
-        diffuseDst[0] = linearToSRGB(diffuseResult[0]);
-        diffuseDst[1] = linearToSRGB(diffuseResult[1]);
-        diffuseDst[2] = linearToSRGB(diffuseResult[2]);
-        // Yes, we do need to convert metallic from linear to srgb
-        metallic = linearToSRGB(metallic);
-
-        if (*opacitySrc < 1.0f)
-            hasTransparency = true;
-        *opacityDst = *opacitySrc; // preserve opacity (may be noop if hasConstOpacity)
-
-        // The alpha channel of specularSrc contains glossiness, convert it to roughness and
-        // assign to green channel. Assign metallic to the blue channel.
-        mrDst[0] = 0.0f;
-        mrDst[1] = 1.0f - specularSrc[3];
-        mrDst[2] = metallic;
-
-        // advance to next pixel
-        diffuseSrc += diffuseSrcStep;
-        opacitySrc += opacitySrcStep;
-        specularSrc += specularSrcStep;
-        diffuseDst += diffuseDstStep;
-        opacityDst += opacityDstStep;
-        mrDst += 3;
+    if (diffuseGrid.width == mrGrid.width && diffuseGrid.height == mrGrid.height) {
+        _convertPixelsToMetallicRoughness(static_cast<size_t>(diffuseGrid.width) *
+                                            diffuseGrid.height,
+                                          diffuseSrc,
+                                          diffuseSrcStep,
+                                          opacitySrc,
+                                          opacitySrcStep,
+                                          specularSrc,
+                                          specularSrcStep,
+                                          diffuseDstImage.pixels.data(),
+                                          dstImageChannels,
+                                          mrDstImage.pixels.data(),
+                                          hasTransparency);
+        return true;
     }
+
+    // Both textures are present but their sizes differ. Compute each result in its own pass, at
+    // the size of its source, releasing each resampled image before allocating the next one.
+    // Resampling into a temporary copy, rather than sampling the other source in place for each
+    // output pixel, costs one extra image the size of the output being computed, but keeps the
+    // filtering in imageResample(). Along an enlarged axis this gives the same values as linear
+    // interpolation in place, and along a shrunk axis it's properly filtered, which in place
+    // sampling would need its own area filter for. If the memory becomes a problem for very large
+    // textures, sampling in place (not implemented) could replace the copies.
+    // Each source is resampled with its own texture wrap modes.
+    {
+        Image specularResampled;
+        if (!imageResample(specularSrcImage,
+                           diffuseSrcImage.width,
+                           diffuseSrcImage.height,
+                           specularResampled,
+                           specularWrapS,
+                           specularWrapT)) {
+            return false;
+        }
+        _convertPixelsToMetallicRoughness(static_cast<size_t>(diffuseSrcImage.width) *
+                                            diffuseSrcImage.height,
+                                          diffuseSrc,
+                                          diffuseSrcStep,
+                                          opacitySrc,
+                                          opacitySrcStep,
+                                          specularResampled.pixels.data(),
+                                          specularResampled.channels,
+                                          diffuseDstImage.pixels.data(),
+                                          dstImageChannels,
+                                          nullptr,
+                                          hasTransparency);
+    }
+    {
+        Image diffuseResampled;
+        if (!imageResample(diffuseSrcImage,
+                           specularSrcImage.width,
+                           specularSrcImage.height,
+                           diffuseResampled,
+                           diffuseWrapS,
+                           diffuseWrapT)) {
+            return false;
+        }
+        _convertPixelsToMetallicRoughness(static_cast<size_t>(specularSrcImage.width) *
+                                            specularSrcImage.height,
+                                          diffuseResampled.pixels.data(),
+                                          diffuseResampled.channels,
+                                          nullptr,
+                                          0,
+                                          specularSrc,
+                                          specularSrcStep,
+                                          nullptr,
+                                          0,
+                                          mrDstImage.pixels.data(),
+                                          hasTransparency);
+    }
+    return true;
 }
 
 // convert color component expected to be in the range [0,1] to the range [0,255]
@@ -272,6 +423,29 @@ translateSpecularGlossinessToMetallicRoughness(ImportGltfContext& ctx,
     GfVec4f diffuseFactor = diffuseIn.value.Get<GfVec4f>();
     GfVec4f specularGlossFactor = specularIn.value.Get<GfVec4f>();
 
+    // Use the diffuse and opacity inputs, with no metalness and a roughness based on the
+    // glossiness factor alone. A diffuse texture input doesn't include the RGB diffuse factor,
+    // which is applied as its scale. Without a diffuse texture, the diffuse input only holds the
+    // RGBA diffuse factor, which is split into a color and an opacity like for solid colors below.
+    auto useDiffuseOnly = [&]() {
+        if (diffuseIn.image >= 0) {
+            diffuseOut = diffuseIn;
+            diffuseOut.scale[0] *= diffuseFactor[0];
+            diffuseOut.scale[1] *= diffuseFactor[1];
+            diffuseOut.scale[2] *= diffuseFactor[2];
+            opacityOut = opacityIn;
+        } else {
+            diffuseOut.image = -1;
+            diffuseOut.value = GfVec3f(diffuseFactor[0], diffuseFactor[1], diffuseFactor[2]);
+            opacityOut.image = -1;
+            opacityOut.value = diffuseFactor[3];
+        }
+        metallicOut.image = -1;
+        metallicOut.value = 0.0f;
+        roughnessOut.image = -1;
+        roughnessOut.value = 1.0f - specularGlossFactor[3];
+    };
+
     if (diffuseIn.image < 0 && specularIn.image < 0) {
 
         // Handle simple case of solid colors only
@@ -293,12 +467,20 @@ translateSpecularGlossinessToMetallicRoughness(ImportGltfContext& ctx,
 
         // This case is for when specular factors are all near zero. We simply use the diffuse and
         // opacity inputs
-        diffuseOut = diffuseIn;
-        opacityOut = opacityIn;
-        metallicOut.image = -1;
-        metallicOut.value = 0.0f;
-        roughnessOut.image = -1;
-        roughnessOut.value = 1.0f - specularGlossFactor[3];
+        useDiffuseOnly();
+        return true;
+
+    } else if (diffuseIn.image >= 0 && specularIn.image >= 0 &&
+               (diffuseIn.uvIndex != specularIn.uvIndex ||
+                diffuseIn.uvRotation != specularIn.uvRotation ||
+                diffuseIn.uvScale != specularIn.uvScale ||
+                diffuseIn.uvTranslation != specularIn.uvTranslation)) {
+
+        // The conversion pairs diffuse and specular texels at the same texture coordinates, which
+        // is only meaningful if both textures are mapped the same way
+        TF_WARN("Diffuse and specular textures use different texture coordinates or transforms. "
+                "Cannot convert from specular-gloss to metallic-roughness. Dropping specular");
+        useDiffuseOnly();
         return true;
 
     } else {
@@ -322,55 +504,61 @@ translateSpecularGlossinessToMetallicRoughness(ImportGltfContext& ctx,
             specularSrcImage.read(specularImageAsset, 4);
         }
 
-        // If both the diffuse and specular images are present but are of different sizes, we ignore
-        // the specular image and just use the diffuse texture, setting metallic to 0 and use the
-        // glossiness factor to determine roughness.
-        if (!diffuseSrcImage.isEmpty() && !specularSrcImage.isEmpty() &&
-            (diffuseSrcImage.width != specularSrcImage.width ||
-             diffuseSrcImage.height != specularSrcImage.height)) {
-            TF_WARN("Diffuse and specular images are of different sizes. Cannot convert from "
-                    "specular-gloss to metallic-roughness. Dropping specular");
-
-            diffuseOut = diffuseIn;
-            opacityOut = opacityIn;
-            metallicOut.image = -1;
-            metallicOut.value = 0.0f;
-            roughnessOut.image = -1;
-            roughnessOut.value = 1.0f - specularGlossFactor[3];
-            return true;
-        }
-
         // define keys for diffuse and specular components
         int diffuseKey = diffuseIn.image >= 0 ? diffuseIn.image : _getIntegerKey(diffuseFactor);
         int specularKey =
           specularIn.image >= 0 ? specularIn.image : _getIntegerKey(specularGlossFactor);
 
         // create texture names. We will use these to determine uniqueness and detect
-        // previous conversions
+        // previous conversions. The factors are baked into the generated images, so they are part
+        // of the names, exactly, even when textures are present. Textures of different sizes are
+        // resampled with their wrap modes, which affect the edge pixels, so then those are too.
+        const bool resampled = !diffuseSrcImage.isEmpty() && !specularSrcImage.isEmpty() &&
+                               (diffuseSrcImage.width != specularSrcImage.width ||
+                                diffuseSrcImage.height != specularSrcImage.height);
+        const std::string wrapSuffix =
+          resampled ? "-w" + std::to_string(static_cast<int>(_imageWrap(diffuseIn.wrapS))) +
+                        std::to_string(static_cast<int>(_imageWrap(diffuseIn.wrapT))) +
+                        std::to_string(static_cast<int>(_imageWrap(specularIn.wrapS))) +
+                        std::to_string(static_cast<int>(_imageWrap(specularIn.wrapT)))
+                    : std::string();
+        const std::string factorSuffix =
+          _factorSuffix("d", diffuseFactor) + _factorSuffix("s", specularGlossFactor) + wrapSuffix;
         std::string diffuseTextureName =
-          _genImageName("specgloss-diffuse", diffuseKey, specularKey);
+          _genImageName("specgloss-diffuse", diffuseKey, specularKey) + factorSuffix;
         std::string metallicRoughnessTextureName =
-          _genImageName("specgloss-mr", diffuseKey, specularKey);
+          _genImageName("specgloss-mr", diffuseKey, specularKey) + factorSuffix;
+        // Whether the generated diffuse image has transparency is cached along with the images
+        const std::string transparencyKey = diffuseTextureName + ":hasTransparency";
 
         // lookup texture names in cache to see if the combination of diffuse and specular
         // textures/factors have already been processed
         int diffuseImageIndex = lookupTexture(cache, diffuseTextureName);
         int mrImageIndex = lookupTexture(cache, metallicRoughnessTextureName);
 
-        bool hasTransparency = false;
+        bool hasTransparency = lookupTexture(cache, transparencyKey) == 1;
 
         // the textures are not in the cache so we need to create them
         if (diffuseImageIndex < 0 || mrImageIndex < 0) {
             Image diffuseDstImage;
             Image metallicRoughnessDstImage;
 
-            _convertSpecularGlossToMetalicRough(diffuseSrcImage,
-                                                diffuseFactor,
-                                                specularSrcImage,
-                                                specularGlossFactor,
-                                                diffuseDstImage,
-                                                metallicRoughnessDstImage,
-                                                hasTransparency);
+            if (!_convertSpecularGlossToMetalicRough(diffuseSrcImage,
+                                                     diffuseFactor,
+                                                     _imageWrap(diffuseIn.wrapS),
+                                                     _imageWrap(diffuseIn.wrapT),
+                                                     specularSrcImage,
+                                                     specularGlossFactor,
+                                                     _imageWrap(specularIn.wrapS),
+                                                     _imageWrap(specularIn.wrapT),
+                                                     diffuseDstImage,
+                                                     metallicRoughnessDstImage,
+                                                     hasTransparency)) {
+                TF_WARN("Failed to convert the diffuse and specular textures from specular-gloss "
+                        "to metallic-roughness. Dropping specular");
+                useDiffuseOnly();
+                return true;
+            }
 
             // create the new diffuse USD image
             ctx.usd->reserveImages(2);
@@ -390,31 +578,32 @@ translateSpecularGlossinessToMetallicRoughness(ImportGltfContext& ctx,
             metallicRoughnessDstImage.write(usdMRImage);
             cache[metallicRoughnessTextureName] = usdMetallicImageIndex;
             mrImageIndex = usdMetallicImageIndex;
+            cache[transparencyKey] = hasTransparency ? 1 : 0;
         }
 
-        // for the new diffuse and opacity Inputs, use the wrapping, scale, bias and 2d transforms
-        // of one of the diffuse or specular inputs (preferably the diffuse input)
+        // for the new diffuse and opacity Inputs, use the texture coordinates, wrapping and 2d
+        // transforms of one of the diffuse or specular inputs (preferably the diffuse input)
         diffuseOut = diffuseIn.image >= 0 ? diffuseIn : specularIn;
-        setInputImage(diffuseOut, diffuseImageIndex, 0, AdobeTokens->rgb, AdobeTokens->sRGB);
+        _setGeneratedImage(diffuseOut, diffuseImageIndex, AdobeTokens->rgb, AdobeTokens->sRGB);
 
         if (hasTransparency && alphaMode != "OPAQUE") {
             opacityOut = diffuseOut;
-            setInputImage(opacityOut, diffuseImageIndex, 0, AdobeTokens->a, AdobeTokens->raw);
+            _setGeneratedImage(opacityOut, diffuseImageIndex, AdobeTokens->a, AdobeTokens->raw);
         } else {
             opacityOut.image = -1;
             opacityOut.value = VtValue();
         }
 
-        // for the new metallic and roughness Inputs, use the wrapping, scale, bias and 2d
+        // for the new metallic and roughness Inputs, use the texture coordinates, wrapping and 2d
         // transforms of one of the diffuse or specular inputs (preferably the specular input)
         metallicOut = specularIn.image >= 0 ? specularIn : diffuseIn;
         roughnessOut = specularIn.image >= 0 ? specularIn : diffuseIn;
 
         // metallic uses the b channel
-        setInputImage(metallicOut, mrImageIndex, 0, AdobeTokens->b, AdobeTokens->raw);
+        _setGeneratedImage(metallicOut, mrImageIndex, AdobeTokens->b, AdobeTokens->raw);
 
         // roughness uses the g channel
-        setInputImage(roughnessOut, mrImageIndex, 0, AdobeTokens->g, AdobeTokens->raw);
+        _setGeneratedImage(roughnessOut, mrImageIndex, AdobeTokens->g, AdobeTokens->raw);
     }
 
     return true;

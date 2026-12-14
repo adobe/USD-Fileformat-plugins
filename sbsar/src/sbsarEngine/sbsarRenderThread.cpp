@@ -9,8 +9,8 @@ the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR REPRESENTA
 OF ANY KIND, either express or implied. See the License for the specific language
 governing permissions and limitations under the License.
 */
+#include <sbsarEngine/engineBackend.h>
 #include <sbsarEngine/sbsarAssetCache.h>
-#include <sbsarEngine/sbsarEngine.h>
 #include <sbsarEngine/sbsarInputImageCache.h>
 #include <sbsarEngine/sbsarPackageCache.h>
 #include <sbsarEngine/sbsarRender.h>
@@ -33,6 +33,7 @@ governing permissions and limitations under the License.
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -40,8 +41,7 @@ namespace adobe::usd::sbsar {
 
 using namespace std::chrono_literals;
 
-//! Key : package path + parse result
-using RenderCacheKey = std::pair<std::string, std::string>;
+// RenderCacheKey (package path + parsed sub-path) is defined in engineBackend.h.
 
 // ---------------------------------------------------------------------------
 // Render thread lifetime — three invariants govern this file
@@ -79,12 +79,21 @@ using RenderCacheKey = std::pair<std::string, std::string>;
 // — so the constraint to honor when extending render-thread work is:
 // nothing on the shutdown path may require the loader lock. Relatedly,
 // ExitProcess can terminate the render thread mid-lock, leaving the
-// underlying SRWLOCK orphaned; shutdown() uses try_lock to avoid
-// deadlocking on it.
+// underlying SRWLOCK orphaned. Explicit shutdown takes the state lock as
+// a wakeup barrier; only the static-teardown fallback uses try_lock to
+// avoid deadlocking on an orphaned lock.
 // ---------------------------------------------------------------------------
 
 struct RenderThreadState
 {
+    enum class ShutdownMode
+    {
+        Explicit,
+        AtExit
+    };
+
+    static constexpr std::size_t maxTrackedFailuresPerClass = 1024;
+
     std::thread renderThread;
     std::mutex lock;
     std::condition_variable cv;
@@ -95,18 +104,60 @@ struct RenderThreadState
     CacheStats cacheStats;
     SbsarConfigRefPtr config;
     std::map<RenderCacheKey, ParsePathResult> readRequests;
+    std::set<RenderCacheKey> failedRequests;
+    std::set<RenderCacheKey> retryableFailures;
+    bool cacheClearRequested = false;
 
     static std::shared_ptr<RenderThreadState> create();
 
     // Idempotent: sets stopRequested, wakes the render thread, and joins it.
     // Safe to call from any thread other than the render thread itself.
-    void shutdown();
+    void shutdown(ShutdownMode mode = ShutdownMode::Explicit);
+
+    // Idempotent: sets stopRequested and wakes the render thread and any requestRender() waiter,
+    // WITHOUT joining. Used to release blocked callers before host teardown; shutdown() does the
+    // join. Safe to call from any thread other than the render thread itself.
+    void beginShutdown(ShutdownMode mode = ShutdownMode::Explicit);
 
     ~RenderThreadState();
 
 private:
     RenderThreadState() = default;
 };
+
+static void
+recordRenderFailure(std::set<RenderCacheKey>& failures,
+                    std::set<RenderCacheKey>& otherFailures,
+                    const RenderCacheKey& requestKey)
+{
+    otherFailures.erase(requestKey);
+    failures.insert(requestKey);
+    if (failures.size() <= RenderThreadState::maxTrackedFailuresPerClass) {
+        return;
+    }
+
+    auto entryToEvict = failures.begin();
+    if (entryToEvict != failures.end() && *entryToEvict == requestKey) {
+        ++entryToEvict;
+    }
+    if (entryToEvict != failures.end()) {
+        failures.erase(entryToEvict);
+    }
+}
+
+static void
+clearCaches(RenderThreadState& state)
+{
+    state.cacheStats = CacheStats();
+    state.assetCache.clearCache();
+    getEngineBackend().clearCache(state.assetCache);
+    state.failedRequests.clear();
+    state.retryableFailures.clear();
+    clearInputImageCache();
+    clearPackageCache();
+    state.cacheClearRequested = false;
+    state.cv.notify_all();
+}
 
 void
 renderThreadFn(std::weak_ptr<RenderThreadState> weakState);
@@ -129,10 +180,11 @@ bool g_shuttingDown = false;
 // Ordering proof: g_state above is namespace-scope and its initializer is
 // shared_ptr's default constructor, which is constexpr in C++17 — so g_state
 // is constant-initialized during the static-init phase, before any dynamic
-// initialization. ShutdownAtExit is a function-local static, so it registers
-// with __cxa_atexit on first call to getRenderThreadState(), strictly later.
-// LIFO destruction therefore guarantees this hook runs first, while
-// USD/Substance/asset resolver are still alive — the safe window to join.
+// initialization. getRenderThreadState() constructs the caches used by the
+// render-thread shutdown path before this function-local static registers with
+// __cxa_atexit. LIFO destruction therefore guarantees this hook runs before
+// g_state and both caches, while USD/Substance/asset resolver are still alive
+// — the safe window to join.
 struct ShutdownAtExit
 {
     ~ShutdownAtExit()
@@ -146,7 +198,7 @@ struct ShutdownAtExit
         if (state) {
             // Drain the render thread synchronously. We still hold a strong
             // reference here, so the render thread cannot be the last holder.
-            state->shutdown();
+            state->shutdown(RenderThreadState::ShutdownMode::AtExit);
         }
         // 'state' drops here. If no consumer thread still holds a reference,
         // ~RenderThreadState runs now on the main thread; shutdown() is
@@ -164,6 +216,10 @@ getRenderThreadState()
         return nullptr;
     }
     if (!g_state) {
+        // The render thread clears these caches while draining. Construct their
+        // mutex-owning singletons before shutdownHook so they remain alive through join().
+        initializeInputImageCache();
+        initializePackageCache();
         g_state = RenderThreadState::create();
         // First-use registration of the atexit drain — see ShutdownAtExit.
         static const ShutdownAtExit shutdownHook;
@@ -188,29 +244,12 @@ RenderThreadState::create()
 }
 
 void
-RenderThreadState::shutdown()
+RenderThreadState::shutdown(ShutdownMode mode)
 {
     if (shutdownStarted.exchange(true)) {
         return;
     }
-    stopRequested = true;
-    {
-        // try_lock, not lock: normally serializes with a render-thread
-        // waiter mid-predicate-check to close the missed-wakeup window.
-        // On Windows, ExitProcess can kill the render thread mid-lock and
-        // orphan the SRWLOCK; a blocking acquire would deadlock. The worst
-        // case if we proceed without the lock is one missed wakeup,
-        // bounded by cv.wait_for's 30 s timeout.
-        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
-        if (!guard.owns_lock()) {
-            TF_RUNTIME_ERROR("SbsarRenderThread: shutdown could not acquire state lock — "
-                             "render thread likely terminated mid-lock by ExitProcess");
-        }
-    }
-    // Wake the render thread (and any requestRender() waiters) so they observe
-    // stopRequested and exit promptly, instead of sitting in cv.wait_for() for
-    // up to 30 s before join() can complete.
-    cv.notify_all();
+    beginShutdown(mode);
     TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: Waiting for render thread to stop\n");
     if (renderThread.joinable()) {
         renderThread.join();
@@ -218,17 +257,32 @@ RenderThreadState::shutdown()
         // Should be joinable from construction until we join it here.
         TF_RUNTIME_ERROR("SbsarRenderThread: render thread is not joinable at shutdown");
     }
-    TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: Cleaning up renderer\n");
-    // At this point no other thread of ours can touch state members. Clear the
-    // renderer explicitly so its (intentionally no-op-deleted) shared_ptr is
-    // released here rather than during arbitrary member-destruction order.
-    renderer.reset();
+}
+
+void
+RenderThreadState::beginShutdown(ShutdownMode mode)
+{
+    // Publish stop first (atomic) so the render thread and any requestRender() waiter observe it at
+    // their next lock-free check. Explicit shutdown then takes the lock as a barrier so a waiter
+    // between its stopRequested check and cv.wait_for() cannot miss the notification.
+    stopRequested = true;
+    if (mode == ShutdownMode::AtExit) {
+        // Windows may have terminated the worker while it held the state lock.
+        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
+        if (!guard.owns_lock()) {
+            TF_WARN("SbsarRenderThread: could not acquire state lock during static teardown; "
+                    "shutdown notification is best-effort");
+        }
+    } else {
+        std::lock_guard<std::mutex> guard(lock);
+    }
+    cv.notify_all();
 }
 
 RenderThreadState::~RenderThreadState()
 {
     TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: Releasing\n");
-    shutdown();
+    shutdown(ShutdownMode::AtExit);
 }
 
 //! \brief Render thread function
@@ -245,7 +299,20 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
         // iteration. ShutdownAtExit pins its own reference across join(), so
         // this thread is never the last holder — see RenderThreadState::shutdown.
         std::shared_ptr<RenderThreadState> state = weakState.lock();
-        if (!state || state->stopRequested) {
+        if (!state) {
+            return;
+        }
+        if (state->stopRequested) {
+            std::unique_lock<std::mutex> guard(state->lock);
+            TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: Cleaning up renderer\n");
+            state->assetCache.clearCache();
+            clearInputImageCache();
+            clearPackageCache();
+            getEngineBackend().prepareShutdown(state->assetCache);
+            state->renderer.reset();
+            state->cacheClearRequested = false;
+            guard.unlock();
+            state->cv.notify_all();
             return;
         }
         try {
@@ -254,11 +321,17 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                 firstIteration = false;
             }
             std::unique_lock<std::mutex> guard(state->lock);
+            if (state->cacheClearRequested) {
+                clearCaches(*state);
+            }
             // INVARIANT: The lock (guard) must be held at the start and end of each
-            // iteration of this inner loop. The lock is temporarily released during
-            // executeGraph() for the expensive rendering, but must be re-acquired
-            // before any continue/break. Any new exit path must maintain this.
+            // iteration of this inner loop. IEngineBackend::renderGraph() may temporarily
+            // release it for the expensive part of rendering, but guarantees it is
+            // re-acquired before returning. Any new exit path must maintain this.
             while (!state->readRequests.empty() && !state->stopRequested) {
+                if (state->cacheClearRequested) {
+                    clearCaches(*state);
+                }
                 auto req = state->readRequests.begin();
                 ParsePathResult parsePathResult = req->second;
                 std::string packagePath = req->first.first;
@@ -268,16 +341,22 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                 // renderSbsarAsset failed, the texture might have been
                 // prefetched at this point so we can skip rendering
                 if (!state->assetCache.hasRenderResult(parsePathResult)) {
-                    // We initialize the renderer just before it is needed to render a request
+                    // We initialize the renderer just before it is needed to render a request.
+                    // Constructing it on the render thread avoids creating GL/GPU contexts from the
+                    // wrong thread.
                     if (!state->renderer) {
-                        TF_DEBUG(SBSAR_RENDER)
-                          .Msg("SbsarRenderThread: Initialize Substance engine\n");
-                        // Make sure the renderer is initialized inside the render thread
-                        // to avoid any issues with creating GL contexts from the wrong thread
-                        state->renderer = std::shared_ptr<SubstanceAir::Renderer>(
-                          new SubstanceAir::Renderer(SubstanceAir::RenderOptions(),
-                                                     getPreferredEngineDll()),
-                          [](SubstanceAir::Renderer*) {});
+                        state->renderer = getEngineBackend().createRenderer();
+                        if (!state->renderer) {
+                            TF_RUNTIME_ERROR("SbsarRenderThread: engine unavailable, dropping "
+                                             "request for %s, %s",
+                                             packagePath.c_str(),
+                                             requestKey.second.c_str());
+                            recordRenderFailure(
+                              state->retryableFailures, state->failedRequests, requestKey);
+                            state->readRequests.erase(requestKey);
+                            state->cv.notify_all();
+                            break;
+                        }
                     }
 
                     ++state->cacheStats.renderingCall;
@@ -296,34 +375,29 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                           "SbsarRenderThread: Failed to get graph instance for %s, %s",
                           packagePath.c_str(),
                           requestKey.second.c_str());
+                        recordRenderFailure(
+                          state->failedRequests, state->retryableFailures, requestKey);
                         state->readRequests.erase(requestKey);
                         state->cv.notify_all();
                         continue;
                     }
 
-                    // Prepare the graph instance (fast, under lock)
-                    prepareGraph(*state->renderer, *instance, parsePathResult);
-
-                    // Release lock for the expensive rendering
-                    guard.unlock();
-
-                    try {
-                        executeGraph(*state->renderer, instance->getGraphInstance());
-                    } catch (std::exception& e) {
-                        TF_RUNTIME_ERROR("SbsarRenderThread: Render failed for %s: %s",
-                                         packagePath.c_str(),
-                                         e.what());
-                        guard.lock();
+                    // The backend handles its own lock/unlock discipline internally (BLEND
+                    // releases it for the expensive render) but always returns with the lock
+                    // held again, whatever the outcome.
+                    if (!getEngineBackend().renderGraph(
+                          *state->renderer, *instance, parsePathResult, state->assetCache, guard)) {
+                        if (getEngineBackend().isLastFailureRetryable()) {
+                            recordRenderFailure(
+                              state->retryableFailures, state->failedRequests, requestKey);
+                        } else {
+                            recordRenderFailure(
+                              state->failedRequests, state->retryableFailures, requestKey);
+                        }
                         state->readRequests.erase(requestKey);
                         state->cv.notify_all();
                         continue;
                     }
-
-                    // Re-acquire lock to store results and update shared state
-                    guard.lock();
-
-                    // Collect results and store in cache (under lock)
-                    collectAndStoreResults(*instance, parsePathResult, state->assetCache);
                 } else {
                     ++state->cacheStats.resultFoundInCache;
                     TF_DEBUG(SBSAR_RENDER)
@@ -339,11 +413,15 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                 state->readRequests.erase(requestKey);
                 state->cv.notify_all();
             }
+            getEngineBackend().processDeferredWork();
             TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: waiting for jobs\n");
             // Notify before sleeping so any stuck threads get a wakeup
             state->cv.notify_all();
             if (!state->stopRequested) {
-                state->cv.wait_for(guard, 30s);
+                state->cv.wait_for(guard, 30s, [&state] {
+                    return state->stopRequested || state->cacheClearRequested ||
+                           !state->readRequests.empty();
+                });
             }
             TF_DEBUG(SBSAR_RENDER).Msg("SbsarRenderThread: Renderthread waking up\n");
         } catch (std::exception& e) {
@@ -353,7 +431,7 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                 state->stopRequested = true;
             }
             state->cv.notify_all();
-            return;
+            continue;
         } catch (...) {
             TF_RUNTIME_ERROR("SbsarRenderThread: Exception");
             {
@@ -361,7 +439,7 @@ renderThreadFn(std::weak_ptr<RenderThreadState> weakState)
                 state->stopRequested = true;
             }
             state->cv.notify_all();
-            return;
+            continue;
         }
         // 'state' shared_ptr drops here, bringing the refcount back down so
         // that the owning ShutdownAtExit / consumer threads control destruction.
@@ -422,6 +500,9 @@ requestRender(const std::string& packagePath, const std::string& packagedPath)
     auto requestKey = std::make_pair(packagePath, packagedPath);
     {
         std::unique_lock<std::mutex> guard(state->lock);
+        if (state->stopRequested) {
+            return ResultType{};
+        }
         // Checking for cached result
         auto result = findResultInCache<ResultType>(parseOutput, state.get());
         if (resultIsValid(result)) {
@@ -438,6 +519,11 @@ requestRender(const std::string& packagePath, const std::string& packagedPath)
                "thread\n",
                packagePath.c_str(),
                packagedPath.c_str());
+
+        if (state->failedRequests.find(requestKey) != state->failedRequests.end()) {
+            return ResultType{};
+        }
+        state->retryableFailures.erase(requestKey);
 
         // Check if a read requests for this texture has already
         // been submitted
@@ -474,6 +560,13 @@ requestRender(const std::string& packagePath, const std::string& packagedPath)
                         "or ArAsset): %s, %s\n",
                         packagePath.c_str(),
                         packagedPath.c_str());
+                return ResultType{};
+            }
+
+            if (state->failedRequests.find(requestKey) != state->failedRequests.end()) {
+                return ResultType{};
+            }
+            if (state->retryableFailures.find(requestKey) != state->retryableFailures.end()) {
                 return ResultType{};
             }
 
@@ -523,10 +616,17 @@ clearCache()
         return;
     }
     std::unique_lock<std::mutex> guard(state->lock);
-    state->cacheStats = CacheStats();
-    state->assetCache.clearCache();
-    clearInputImageCache();
-    clearPackageCache();
+    if (state->stopRequested) {
+        return;
+    }
+    state->cacheClearRequested = true;
+    state->cv.notify_all();
+    constexpr auto kCacheClearTimeout = 60s;
+    if (!state->cv.wait_for(guard, kCacheClearTimeout, [&state] {
+            return state->stopRequested || !state->cacheClearRequested;
+        })) {
+        TF_RUNTIME_ERROR("SbsarRenderThread: Timed out waiting for cache clear");
+    }
 }
 
 CacheStats&
@@ -541,6 +641,40 @@ getCacheStats()
         return sEmptyStats;
     }
     return state->cacheStats;
+}
+
+void
+BeginShutdownEngine()
+{
+    // Peek the singleton without creating it: if the engine was never used there is nothing to
+    // wake.
+    std::shared_ptr<RenderThreadState> state;
+    {
+        std::lock_guard<std::mutex> _l(g_renderInitMutex);
+        g_shuttingDown = true;
+        state = g_state;
+    }
+    if (state) {
+        state->beginShutdown();
+    }
+}
+
+void
+ShutdownEngine()
+{
+    // The same teardown the atexit hook (ShutdownAtExit) performs, exposed so the host can control
+    // ordering relative to its own subsystems. Take ownership of g_state and mark shutting-down so
+    // no USD worker re-creates it; if the atexit hook or a prior call already ran, g_state is null
+    // and this is a no-op. shutdown() itself is idempotent.
+    std::shared_ptr<RenderThreadState> state;
+    {
+        std::lock_guard<std::mutex> _l(g_renderInitMutex);
+        g_shuttingDown = true;
+        state = std::move(g_state);
+    }
+    if (state) {
+        state->shutdown();
+    }
 }
 
 } // namespace adobe::usd::sbsar

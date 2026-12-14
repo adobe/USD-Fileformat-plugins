@@ -1,0 +1,217 @@
+#usda 1.0
+(
+    defaultPrim = "Scene"
+    upAxis = "Y"
+)
+
+# Textured MaterialX OpenPBR materials whose texture readers carry a hot-pink fallback.
+def Xform "Scene"
+{
+    def Mesh "DefaultScale" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </Scene/Materials/FallbackDefaultScale>
+    }
+
+    def Mesh "NonDefaultScale" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </Scene/Materials/FallbackScaled>
+    }
+
+    def Mesh "Constant" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </Scene/Materials/ConstantFactors>
+    }
+
+    def "Materials"
+    {
+        # Default texture scale: nothing but the texture may drive base color, alpha and occlusion.
+        def Material "FallbackDefaultScale"
+        {
+            token outputs:mtlx:surface.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/OpenPBR.outputs:out>
+
+            def NodeGraph "OpenPBR"
+            {
+                def Shader "texCoordReader"
+                {
+                    uniform token info:id = "ND_geompropvalue_vector2"
+                    string inputs:geomprop = "st"
+                    float2 outputs:out
+                }
+
+                def Shader "base_color"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (1, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    color3f outputs:rgb
+                }
+
+                def Shader "geometry_opacity"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (1, 0.2, 0.7, 0.4)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:a
+                }
+
+                def Shader "occlusion"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (0.3, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:r
+                }
+
+                def Shader "AmbientOcclusionAsColor"
+                {
+                    uniform token info:id = "ND_convert_float_color3"
+                    float inputs:in.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/occlusion.outputs:r>
+                    color3f outputs:out
+                }
+
+                def Shader "AmbientOcclusionBaseColor"
+                {
+                    uniform token info:id = "ND_mix_color3"
+                    color3f inputs:bg.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/base_color.outputs:rgb>
+                    color3f inputs:fg.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/AmbientOcclusionAsColor.outputs:out>
+                    float inputs:mix = 0
+                    color3f outputs:out
+                }
+
+                def Shader "OpenPBR"
+                {
+                    uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                    color3f inputs:base_color.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/AmbientOcclusionBaseColor.outputs:out>
+                    float inputs:geometry_opacity.connect = </Scene/Materials/FallbackDefaultScale/OpenPBR/geometry_opacity.outputs:a>
+                    token outputs:out
+                }
+            }
+        }
+
+        # Non-default texture scale: the scale, not the fallback, becomes the factor.
+        def Material "FallbackScaled"
+        {
+            token outputs:mtlx:surface.connect = </Scene/Materials/FallbackScaled/OpenPBR/OpenPBR.outputs:out>
+
+            def NodeGraph "OpenPBR"
+            {
+                def Shader "texCoordReader"
+                {
+                    uniform token info:id = "ND_geompropvalue_vector2"
+                    string inputs:geomprop = "st"
+                    float2 outputs:out
+                }
+
+                def Shader "base_color"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (1, 0.2, 0.7, 1)
+                    float4 inputs:scale = (0.5, 0.25, 0.75, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackScaled/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    color3f outputs:rgb
+                }
+
+                def Shader "geometry_opacity"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (1, 0.2, 0.7, 0.4)
+                    float4 inputs:scale = (1, 1, 1, 0.5)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackScaled/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:a
+                }
+
+                def Shader "occlusion"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @Cube_BaseColor.png@
+                    float4 inputs:fallback = (0.3, 0.2, 0.7, 1)
+                    float4 inputs:scale = (0.6, 1, 1, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackScaled/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:r
+                }
+
+                def Shader "AmbientOcclusionAsColor"
+                {
+                    uniform token info:id = "ND_convert_float_color3"
+                    float inputs:in.connect = </Scene/Materials/FallbackScaled/OpenPBR/occlusion.outputs:r>
+                    color3f outputs:out
+                }
+
+                def Shader "AmbientOcclusionBaseColor"
+                {
+                    uniform token info:id = "ND_mix_color3"
+                    color3f inputs:bg.connect = </Scene/Materials/FallbackScaled/OpenPBR/base_color.outputs:rgb>
+                    color3f inputs:fg.connect = </Scene/Materials/FallbackScaled/OpenPBR/AmbientOcclusionAsColor.outputs:out>
+                    float inputs:mix = 0
+                    color3f outputs:out
+                }
+
+                def Shader "OpenPBR"
+                {
+                    uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                    color3f inputs:base_color.connect = </Scene/Materials/FallbackScaled/OpenPBR/AmbientOcclusionBaseColor.outputs:out>
+                    float inputs:geometry_opacity.connect = </Scene/Materials/FallbackScaled/OpenPBR/geometry_opacity.outputs:a>
+                    token outputs:out
+                }
+            }
+        }
+
+        # Untextured control: constants on the surface still export as factors.
+        def Material "ConstantFactors"
+        {
+            token outputs:mtlx:surface.connect = </Scene/Materials/ConstantFactors/OpenPBR/OpenPBR.outputs:out>
+
+            def NodeGraph "OpenPBR"
+            {
+                def Shader "OpenPBR"
+                {
+                    uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                    color3f inputs:base_color = (0.25, 0.5, 0.75)
+                    float inputs:geometry_opacity = 0.5
+                    token outputs:out
+                }
+            }
+        }
+    }
+}

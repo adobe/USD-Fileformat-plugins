@@ -33,3 +33,13 @@ governing permissions and limitations under the License.
 #define IPC_IS_MACOS 0
 #define IPC_IS_LINUX 0
 #endif
+
+namespace adobe::usd::ipc {
+// Raw OS handle passed to a child: a POSIX file descriptor, or a Windows HANDLE. Declared as
+// void* on Windows so this header need not include <windows.h>; processWin casts to HANDLE.
+#if IPC_IS_WINDOWS
+using NativeHandle = void*;
+#else
+using NativeHandle = int;
+#endif
+} // namespace adobe::usd::ipc

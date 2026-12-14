@@ -570,6 +570,7 @@ bindTexture(SdfAbstractData* sdfData,
             const BindInfo& bindInfo,
             const SdfPath& uvOutputAttrPath,
             const SdfPath& textureAssetAttrPath,
+            const TfToken& colorSpace,
             const NormalFormat& initialNormalFormat)
 {
     TF_DEBUG(FILE_FORMAT_SBSAR)
@@ -581,6 +582,7 @@ bindTexture(SdfAbstractData* sdfData,
     // point and these are typically always repeating textures
     input.wrapS = AdobeTokens->repeat;
     input.wrapT = AdobeTokens->repeat;
+    input.colorspace = colorSpace;
     input.scale = kDefaultTexScale;
     input.bias = kDefaultTexBias;
     if (name == OpenPbrTokens->geometry_normal || name == OpenPbrTokens->geometry_coat_normal) {
@@ -599,7 +601,6 @@ bindTexture(SdfAbstractData* sdfData,
 
     if (bindInfo.sdfType == SdfValueTypeNames->Color3f) {
         input.channel = AdobeTokens->rgb;
-        input.colorspace = AdobeTokens->sRGB;
     } else if (bindInfo.sdfType == SdfValueTypeNames->Float3) {
         input.channel = AdobeTokens->rgb;
     } else if (bindInfo.sdfType == SdfValueTypeNames->Float) {
@@ -674,7 +675,13 @@ addUsdOpenPbrShaderImpl(SdfAbstractData* sdfData,
 
         // Create the texture reader
         SdfPath texResultPath = bindTexture(
-          sdfData, scopePath, bindInfo, uvOutputPath, textureAssetAttrPath, initialNormalFormat);
+          sdfData,
+          scopePath,
+          bindInfo,
+          uvOutputPath,
+          textureAssetAttrPath,
+          hasImageUsage(usage, graphDesc) ? getImageColorSpace(usage, graphDesc) : TfToken(),
+          initialNormalFormat);
         return texResultPath;
     };
 

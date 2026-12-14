@@ -16,6 +16,7 @@ governing permissions and limitations under the License.
 #include <memory>
 #include <pxr/base/vt/value.h>
 #include <pxr/pxr.h>
+#include <sbsarEngine/sbsarHostApi.h> // BeginShutdownEngine / ShutdownEngine (host-facing declarations)
 
 #include <string>
 
@@ -64,4 +65,8 @@ getCacheStats();
 
 USDSBSAR_API void
 clearCache();
+
+// BeginShutdownEngine() and ShutdownEngine() (the host-facing shutdown-ordering entry points) are
+// declared in the minimal sbsarHostApi.h included above, so hosts can call them without this
+// header's SubstanceAir includes. Their definitions live in sbsarRenderThread.cpp.
 }

@@ -20,6 +20,8 @@ governing permissions and limitations under the License.
 #include "images.h"
 #include "usdData.h"
 
+#include <pxr/base/gf/matrix2d.h>
+
 namespace adobe::usd {
 /// \ingroup utils_materials
 /// \brief Translates textures and values for material import/export.
@@ -100,6 +102,33 @@ public:
                        Input& out,
                        bool intermediate = false,
                        bool linearize = false);
+
+    /// Converts glTF transmission and scatter-strength inputs into the complementary OpenPBR
+    /// transmission and subsurface slab weights used for thin-walled materials.
+    bool translateThinWalledScatterWeights(const std::string& name,
+                                           const Input& transmission,
+                                           const Input& scatterStrength,
+                                           Input& transmissionOut,
+                                           Input& subsurfaceOut);
+
+    /// Computes the fraction of the combined (transmission OR subsurface) transmission that is
+    /// attributable to the specular transmission lobe:
+    ///   fraction = T / (1 - (1 - T)(1 - S)) = T / (T + S - T*S)
+    /// where T is transmissionWeight and S is subsurfaceWeight. This is the inverse operation of
+    /// translateThinWalledScatterWeights, used when exporting KHR_materials_scatter to blend
+    /// other transmission/subsurface-derived properties by how much each lobe contributes.
+    bool translateTransmissionFraction(const std::string& name,
+                                       const Input& transmissionWeight,
+                                       const Input& subsurfaceWeight,
+                                       Input& out);
+
+    /// Packs a linear color into sRGB RGB and a scalar into raw alpha in one RGBA image.
+    /// Constant factors and image scales are preserved where possible; biases are baked.
+    bool translateColorAlpha(const std::string& name,
+                             const Input& color,
+                             const Input& alpha,
+                             Input& out,
+                             bool intermediate = false);
 
     /// Generates an output value equal to the scaled and biased input value.
     bool translateAffine(const std::string& name,
@@ -192,6 +221,8 @@ public:
     // First term is false if image couldn't be decoded
     std::pair<bool, Image&> getDecodedImage(int index);
 
+    /// Intermediate images retain their encoding format but store only decoded pixels.
+    /// Unknown formats are inferred from the URI, with PNG as the fallback.
     int addImage(Image&& image,
                  const std::string& assetName,
                  const std::string& assetUri,
@@ -274,4 +305,22 @@ multiscatterToSingleScatter(float multiscatter, float anisotropy);
 
 USDFFUTILS_API PXR_NS::GfVec3f
 multiscatterToSingleScatter(const PXR_NS::GfVec3f& multiscatter, float anisotropy);
+
+// The nearest rotation and scale of a UsdTransform2d to a general 2D linear UV transform.
+struct UvTransformDecomposition
+{
+    float rotation = 0.0f; // degrees, counter-clockwise
+    PXR_NS::GfVec2f scale = PXR_NS::GfVec2f(1.0f);
+    // The shear term (c0 · c1) / |c0| that a UsdTransform2d can't express and that is dropped.
+    float shear = 0.0f;
+    // Whether the dropped shear exceeds 1e-4 of the Y scale, i.e. the result is approximate.
+    bool shearDropped = false;
+};
+
+// Converts the linear part m of tc = m·uv + t, with uv a column vector and m[row][column], to the
+// nearest R(r)·S(s) of a UsdTransform2d. The first column c0 of m defines the rotation
+// r = atan2(c0[1], c0[0]) and the X scale |c0|; the Y scale det(m) / |c0| keeps the area and
+// orientation. Returns false for non-finite input or a result that a float can't represent.
+USDFFUTILS_API bool
+decomposeUvTransform(const PXR_NS::GfMatrix2d& linear, UvTransformDecomposition& out);
 }

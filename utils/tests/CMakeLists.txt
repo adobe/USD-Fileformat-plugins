@@ -13,7 +13,8 @@ target_link_libraries(utilsTests
                         usdShade
                         GTest::gtest
                         GTest::gtest_main
-                        fileformatUtilsTest
+                        fileformatUtils
+                        gtestCommon
 )
 
 add_test(NAME utilsTests

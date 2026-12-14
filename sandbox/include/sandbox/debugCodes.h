@@ -12,6 +12,8 @@ governing permissions and limitations under the License.
 
 #pragma once
 
+#include <sandbox/api.h>
+
 #include <pxr/base/tf/debug.h>
 #include <pxr/pxr.h>
 
@@ -19,4 +21,4 @@ PXR_NAMESPACE_OPEN_SCOPE
 TF_DEBUG_CODES(FILE_FORMAT_SANDBOXPROXY, SANDBOXPROXY_PACKAGE_RESOLVER)
 PXR_NAMESPACE_CLOSE_SCOPE
 
-extern const std::string DEBUG_TAG;
+extern USDSANDBOX_API const std::string DEBUG_TAG;

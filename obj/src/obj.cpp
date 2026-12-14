@@ -36,9 +36,11 @@ governing permissions and limitations under the License.
 #include "obj.h"
 #include "debugCodes.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <fast_float/fast_float.h>
 #include <fileformatutils/common.h>
+#include <fileformatutils/pathUtils.h>
 #include <fmt/compile.h>
 #include <fmt/format.h>
 #include <fstream>
@@ -138,7 +140,7 @@ struct ObjIntermediate
 // Escapes non-printable and non-ASCII bytes from attacker-controlled OBJ file
 // content before it flows into diagnostic strings. Without this, raw bytes from
 // malformed input ride %s into TF_WARN/TF_RUNTIME_ERROR stderr output, and any
-// downstream consumer that assumes UTF-8 stderr (e.g. the PSIRT test harness's
+// downstream consumer that assumes UTF-8 stderr (e.g. a test harness's
 // subprocess.stderr.decode) raises UnicodeDecodeError on the first byte >= 0x80.
 static std::string
 escapeDiagnosticBytes(const std::string& s)
@@ -697,7 +699,6 @@ readObjIntermediate(ObjIntermediate& inter)
                     // be made of up to 64 hex colors values packed as
                     // MMRRGGBBMMRRGGBBMMRRGGBB...
                     size_t colorlen = hexLen / 8;
-                    inter.colors.reserve(inter.colors.size() + colorlen);
                     for (size_t i = 0; i < colorlen; ++i) {
                         char rs[3], gs[3], bs[3];
                         p++; // skip MM
@@ -1226,6 +1227,50 @@ readObjInternal(Obj& obj,
     return true;
 }
 
+// Guards a path taken from OBJ/MTL content (an mtllib name or a map_* texture path) before it is
+// resolved against the asset directory. Such a path is only safe if it is relative and stays inside
+// that directory, so we reject empty paths, paths containing NUL/control characters,
+// absolute/drive-relative/UNC paths, and any path that escapes via '..'. After normalization the
+// only way a relative path can point above its parent is a remaining leading '..' component
+// (including the Windows dot-and-space aliases of it), so any such component left in the normalized
+// path means rejection. The cross-OS primitives live in fileformatutils/pathUtils.h so this
+// importer and the glTF importer reject the same classes of crafted path.
+//
+// Known limitation (documented threat-model boundary): normalization here is purely lexical - it
+// collapses '.'/'..' textually but does NOT resolve symlinks. A path that stays lexically inside
+// the asset directory but traverses a symlink pointing elsewhere is not caught here; defending
+// against symlink escapes is the responsibility of the filesystem/sandbox layer, not this lexical
+// check.
+static bool
+isSafeAssetRelativePath(const std::string& path)
+{
+    if (path.empty() || hasControlCharacters(path)) {
+        return false;
+    }
+    const std::string normalized = normalizePathFromAnyOS(path);
+    if (isAbsolutePathFromAnyOS(normalized)) {
+        return false;
+    }
+    return !hasParentTraversal(normalized);
+}
+
+// Guards a content-derived asset path (`path`) at a call site before it is resolved against the
+// asset directory, centralizing the guard-then-warn pattern shared by the importer and exporter.
+// Returns true when the path is unsafe and must be skipped (and emits the standard warning naming
+// `kind`, e.g. "material library" or "texture"); returns false when the path is safe to use.
+static bool
+rejectIfUnsafePath(const std::string& path, const char* kind)
+{
+    if (!isSafeAssetRelativePath(path)) {
+        // The path is attacker-controlled OBJ/MTL content, so escape it before it rides %s into
+        // stderr - a raw control byte or invalid-UTF-8 sequence would otherwise reach the terminal
+        // and break any consumer that decodes stderr as UTF-8 (see escapeDiagnosticBytes).
+        TF_WARN("Skipping unsafe %s path \"%s\"", kind, escapeDiagnosticBytes(path).c_str());
+        return true;
+    }
+    return false;
+}
+
 // Uniquely adds images, keyed by filename, into the Obj, only optionally reading in the actual
 // pixel data from filesystem. Returns the (new or existing) image index on success or -1 on error,
 // which happens if the format is unsupported.
@@ -1236,6 +1281,13 @@ addImage(Obj& obj,
          const std::string& parentPath,
          bool readImages)
 {
+    // Reject content-derived paths that would escape the asset directory before touching the
+    // filesystem: an absolute, UNC, or '..'-traversing texture path could otherwise read files
+    // outside the source asset's directory. Skip the reference (leaving the map undefined) rather
+    // than opening the file or crashing.
+    if (rejectIfUnsafePath(filename, "texture")) {
+        return -1;
+    }
     int imageIndex = obj.images.size();
     auto entry = std::pair<std::string, int>(filename, imageIndex);
     auto it = imageMap.insert(entry);
@@ -1717,6 +1769,12 @@ readObj(Obj& obj, const std::string& filename, bool readImages)
         const std::string parentPath = TfGetPathName(filename);
         for (size_t i = 0; i < obj.libraries.size(); i++) {
             ObjMaterialLibrary& library = obj.libraries[i];
+            // Reject a material-library name that would escape the asset directory (traversal,
+            // absolute, or UNC path) before opening it - a crafted mtllib could otherwise read an
+            // arbitrary file. Skip the reference rather than crash.
+            if (rejectIfUnsafePath(library.filename, "material library")) {
+                continue;
+            }
             obj.importedFilenames.insert(library.filename);
             std::string materialFilename = parentPath + library.filename;
             std::vector<char> materialBuffer;
@@ -1830,9 +1888,21 @@ writeObjGeometry(const Obj& obj, std::fstream& file)
 {
     BufferControl buffer(128000, file);
 
-    if (obj.libraries.size()) {
-        buffer.directWrite("\n\nmtllib");
+    // Only serialize material-library names that are safe to reference. An unsafe name (traversal,
+    // absolute, drive-relative, UNC) must not even appear in the "mtllib" line - the later file
+    // write in writeObj skips it too, so text and written files stay consistent (a hand-built Obj
+    // with a crafted library.filename otherwise leaves a dangling escaping reference in the
+    // output). This applies the SAME isSafeAssetRelativePath predicate the write path uses.
+    {
+        bool wroteHeader = false;
         for (const ObjMaterialLibrary& m : obj.libraries) {
+            if (!isSafeAssetRelativePath(m.filename)) {
+                continue;
+            }
+            if (!wroteHeader) {
+                buffer.directWrite("\n\nmtllib");
+                wroteHeader = true;
+            }
             buffer.directWrite(" " + m.filename);
         }
     }
@@ -1845,7 +1915,7 @@ writeObjGeometry(const Obj& obj, std::fstream& file)
         for (size_t j = 0; j < o.groups.size(); j++) {
             const ObjGroup& g = o.groups[j];
             buffer.write("\n\ng {}", g.name);
-            if (g.colors.size()) {
+            if (g.colors.size() >= g.vertices.size()) {
                 for (size_t i = 0; i < g.vertices.size(); i++) {
                     const GfVec3f& v = g.vertices[i];
                     const GfVec3f& c = g.colors[i];
@@ -1862,23 +1932,32 @@ writeObjGeometry(const Obj& obj, std::fstream& file)
             for (const GfVec3f& v : g.normals) {
                 buffer.write("\nvn {} {} {}", v[0], v[1], v[2]);
             }
-            std::vector<int> faceOffsets(g.faces.size());
+            std::vector<size_t> faceOffsets(g.faces.size());
             size_t accumulated = 0;
             for (size_t j = 0; j < faceOffsets.size(); j++) {
                 faceOffsets[j] = accumulated;
-                accumulated += g.faces[j];
+                accumulated += static_cast<size_t>(std::max(g.faces[j], 0));
             }
             for (const ObjSubset& s : g.subsets) {
-                if (s.material != -1) {
+                if (s.material >= 0 && static_cast<size_t>(s.material) < obj.materials.size()) {
                     buffer.write("\n\nusemtl {}", obj.materials[s.material].name);
                 }
 
                 for (const int& faceId : s.faces) {
+                    // writeObj accepts caller-built Obj data, so don't trust that a subset's face
+                    // ids or a face's vertex range fit the group's arrays.
+                    if (faceId < 0 || static_cast<size_t>(faceId) >= g.faces.size()) {
+                        continue;
+                    }
+                    const size_t faceStart = faceOffsets[faceId];
+                    const size_t faceSize = static_cast<size_t>(std::max(g.faces[faceId], 0));
+                    if (faceStart > g.indices.size() || faceSize > g.indices.size() - faceStart) {
+                        continue;
+                    }
                     buffer.write("\nf");
-                    for (int f = faceOffsets[faceId]; f < faceOffsets[faceId] + g.faces[faceId];
-                         f++) {
-                        const bool hasTextures = f < static_cast<int>(g.uvIndices.size());
-                        const bool hasNormals = f < static_cast<int>(g.normalIndices.size());
+                    for (size_t f = faceStart; f < faceStart + faceSize; f++) {
+                        const bool hasTextures = f < g.uvIndices.size();
+                        const bool hasNormals = f < g.normalIndices.size();
                         if (hasTextures && hasNormals) {
                             int vIndex = g.indices[f] + vOffset;
                             int vtIndex = g.uvIndices[f] + vtOffset;
@@ -1914,7 +1993,20 @@ writeObjMaterials(const Obj& obj, const ObjMaterialLibrary& library, std::fstrea
     std::stringstream ss;
 
     auto writeMap = [&](const std::string& name, const ObjMap& map) -> void {
-        if (!map.filename.empty()) {
+        if (map.filename.empty()) {
+            return;
+        }
+        // Skip an unsafe texture reference before it is serialized into the MTL text. Without this
+        // a hand-built Obj with a crafted map_* filename (e.g. "../../outside.png") would be
+        // written into the material even though the exporter never writes such a file - leaving a
+        // reference that points outside the target directory. Same predicate as the mtllib and
+        // image-write guards, so text and files agree.
+        if (!isSafeAssetRelativePath(map.filename)) {
+            TF_WARN("Skipping unsafe texture path \"%s\" in exported material",
+                    escapeDiagnosticBytes(map.filename).c_str());
+            return;
+        }
+        {
             ss << name;
             if (map.scale != GfVec3f(1.0f)) {
                 ss << " -s " << map.scale[0] << " " << map.scale[1] << " 1.0";
@@ -1927,6 +2019,10 @@ writeObjMaterials(const Obj& obj, const ObjMaterialLibrary& library, std::fstrea
     };
 
     for (int i : library.materials) {
+        // Caller-built Obj data may list library entries that don't name a material.
+        if (i < 0 || static_cast<size_t>(i) >= obj.materials.size()) {
+            continue;
+        }
         const ObjMaterial& m = obj.materials[i];
         ss << "\n";
         ss << "newmtl " << m.name << "\n";
@@ -1996,6 +2092,15 @@ writeObj(const Obj& obj, const std::string& filename, bool sameMaterialName)
     writeObjGeometry(obj, objFile);
 
     for (const ObjMaterialLibrary& library : obj.libraries) {
+        // Defense-in-depth: both the importer (addImage) and the exporter (objExport) already
+        // reduce asset names to their basename before they reach writeObj, so no traversing name
+        // should arrive here through the normal USD import/export path. These guards backstop that
+        // invariant for any future caller that builds an Obj by hand with a crafted
+        // library.filename / image.uri - a traversal, absolute, drive-relative, or UNC path must
+        // not let a write escape the target directory. Skip that library.
+        if (rejectIfUnsafePath(library.filename, "material library")) {
+            continue;
+        }
         const std::string& mtlFilename = parentPath + library.filename;
         std::fstream mtlFile(mtlFilename, std::ios_base::out);
         if (!mtlFile.is_open()) {
@@ -2006,6 +2111,11 @@ writeObj(const Obj& obj, const std::string& filename, bool sameMaterialName)
     }
     for (const ImageAsset& image : obj.images) {
         if (image.uri.empty()) { // can this actually happen?
+            continue;
+        }
+        // Reject a texture name that would escape the target directory (traversal, absolute, or UNC
+        // path) so a crafted name cannot write outside it. Skip that texture.
+        if (rejectIfUnsafePath(image.uri, "texture")) {
             continue;
         }
         const std::string& imgFilename = parentPath + image.uri;

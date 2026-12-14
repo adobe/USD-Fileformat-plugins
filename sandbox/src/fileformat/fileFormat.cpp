@@ -13,6 +13,7 @@ governing permissions and limitations under the License.
 #include "sandbox/fileformat/fileFormat.h"
 
 #include <fileformatutils/common.h>
+#include <fileformatutils/images.h>
 #include <fileformatutils/layerRead.h>
 #include <fileformatutils/layerWriteSdfData.h>
 #include <fileformatutils/resolver.h>
@@ -28,7 +29,6 @@ governing permissions and limitations under the License.
 #include <sandbox/utilities/sandboxAssetCache.h>
 #include <sandbox/utilities/utilities.h>
 
-#include <pxr/base/arch/env.h>
 #include <pxr/base/arch/systemInfo.h>
 #include <pxr/base/js/json.h>
 #include <pxr/base/plug/plugin.h>
@@ -37,6 +37,7 @@ governing permissions and limitations under the License.
 #include <pxr/base/tf/pathUtils.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/pxr.h>
+#include <pxr/usd/ar/inMemoryAsset.h>
 #include <pxr/usd/ar/packageUtils.h>
 #include <pxr/usd/ar/resolvedPath.h>
 #include <pxr/usd/ar/resolver.h>
@@ -50,6 +51,9 @@ governing permissions and limitations under the License.
 
 #include <cstdlib>
 #include <iostream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -68,130 +72,9 @@ namespace {
 // sandboxed worker, so the worker never receives them.
 const std::string kAssetsPathArg = "assetsPath";
 const std::string kAllowLargeAssetsArg = "sandboxAllowLargeAssets";
-
-/*
- * Simple class to override an environment variable on creation, and restore it to its original
- * state in the destructor
- *
- * Because this class works by restoring the original value (and emitting a debug message) in the
- * destructor, if added to a container, it should be added with emplace or emplace back so the
- * destructor doesn't run sooner than intended
- */
-class EnvVarOverride
-{
-public:
-    /*
-     * Create an environment variable override, which will reset an environment variable for as
-     * long as this object exists. This constructor will replace the value, which will be restored
-     * by the destructor
-     *
-     * envVarToOverride: the name of the environment variable to be temporarily overridden
-     * newValue: an optional parameter for the value that will be temporarily given to the
-     *           environment variable
-     */
-    EnvVarOverride(const std::string& envVarToOverride, const std::string& newValue = "")
-      : _paramName(envVarToOverride)
-      , _originalValue(ArchGetEnv(_paramName))
-    {
-        ArchSetEnv(_paramName.c_str(), newValue.c_str(), true);
-        TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
-                     "(HOST) Temporarily modifying environment variable %s.\n\tWas: \"%s\"\n\tNow "
-                     "set to: \"%s\"\n",
-                     _paramName.c_str(),
-                     _originalValue.c_str(),
-                     ArchGetEnv(_paramName).c_str());
-    }
-
-    ~EnvVarOverride()
-    {
-        ArchSetEnv(_paramName.c_str(), _originalValue.c_str(), true);
-        TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
-                     "(HOST) Restored environment variable %s.\n\tValue: \"%s\"\n",
-                     _paramName.c_str(),
-                     ArchGetEnv(_paramName).c_str());
-    }
-
-private:
-    const std::string _paramName;
-    const std::string _originalValue;
-};
-
-/*
- * A helper class that sets all necessary environment variables for relevant operating systems,
- * and restores them when this object goes out of scope. This always updates PXR_PLUGINPATH_NAME
- * by replacing the proxy plugin's path entry with the unsafe plugin root, so the sandboxed
- * process finds the correct (sandboxed) plugins without discovering this proxy plugin.
- *
- * Different temp folders that the sandbox has access to are needed for different OS's. On Mac,
- * TMPDIR is set this way, while on Windows, TMP and TEMP are set. This is not currently needed on
- * Linux.
- */
-class ScopedPluginPathOverride
-{
-private:
-    // Store all environment variable overrides in this list. When this object goes out of scope,
-    // the list will be destructed, and all elements' destructors will restore the original
-    // environment variables
-    std::list<EnvVarOverride> _envVarOverrides;
-
-public:
-    /*
-     * Override relevant environment variables until the destructor is run.
-     *
-     * proxyPluginPath: the location where this plugin (SandboxProxy) is registered. This
-     *                  is likely the directory containing plugin's plugInfo.json, or a
-     *                  parent plugInfo that directs to the proxy plugin's. This entry will
-     *                  be replaced with unsafePluginRoot. This must be the same path as
-     *                  used in PXR_PLUGINPATH_NAME for finding this plugin.
-     * unsafePluginRoot: the sandboxed plugin's directory to substitute in.
-     */
-    ScopedPluginPathOverride(const std::string& proxyPluginPath,
-                             const std::string& unsafePluginRoot)
-    {
-        // Replace only the proxy plugin's entry in PXR_PLUGINPATH_NAME with the unsafe plugin
-        // root, preserving all other path entries
-        std::string newPluginPath = adobe::usd::sandbox::BuildNewPluginPath(
-          ArchGetEnv("PXR_PLUGINPATH_NAME"), proxyPluginPath, unsafePluginRoot);
-        _envVarOverrides.emplace_back("PXR_PLUGINPATH_NAME", newPluginPath);
-
-        // Prevent the subprocess from registering the proxy plugin, when the proxy plugin is
-        // co-located with other usd plugins (such as in bundled app builds, where the proxy may
-        // be found with PXR_PLUGIN_BUILD_LOCATION preset. In other situations, this is redundant
-        // but harmless.
-#if SANDBOX_IS_WINDOWS
-        const std::string pluginNameSep = ";";
-#else
-        const std::string pluginNameSep = ":";
-#endif
-        const std::string existingDisabledPlugins = ArchGetEnv("PXR_DISABLED_PLUGIN_NAMES");
-        const std::string newDisabledPlugins =
-          existingDisabledPlugins.empty()
-            ? "usdSandboxProxy_plugin"
-            : existingDisabledPlugins + pluginNameSep + "usdSandboxProxy_plugin";
-        _envVarOverrides.emplace_back("PXR_DISABLED_PLUGIN_NAMES", newDisabledPlugins);
-
-        // Override OS-specific temp directories so that plugins only use temp directories that
-        // the sandbox has access to
-
-#if SANDBOX_IS_WINDOWS
-        // The sandboxed process has low integrity, which means it can only write to
-        // %USERPROFILE/AppData/LocalLow, so that will be our temp directory
-        const std::filesystem::path windowsTempDirPath =
-          std::filesystem::path(ArchGetEnv("USERPROFILE")) / "AppData" / "LocalLow";
-        const std::string windowsTempDir = windowsTempDirPath.string();
-
-        // Windows can find a temp directory using either using TEMP or TMP environment variables
-        _envVarOverrides.emplace_back("TEMP", windowsTempDir);
-        _envVarOverrides.emplace_back("TMP", windowsTempDir);
-
-#elif SANDBOX_IS_MACOS
-        // The sandbox profile grants access to a specific temp directory (defined in
-        // hardening.h). MacOS finds a temp directory using the TMPDIR environment variable.
-        _envVarOverrides.emplace_back("TMPDIR", adobe::usd::sandbox::hardening::GetTempDirMacOS());
-
-#endif
-    }
-};
+// Suffix of the deprecated per-format asset-path aliases (objAssetsPath, fbxAssetsPath, ...); any
+// field ending in this is treated like assetsPath and stripped before forwarding to the worker.
+const std::string kAssetsPathAliasSuffix = "AssetsPath";
 
 // This should be using PLUG_THIS_PLUGIN but it seems like our build system does not
 // support it yet, so we use the registry to get the plugin path instead.
@@ -342,6 +225,19 @@ getUnsafePluginRoot()
     return unsafePluginRoot;
 }
 
+std::string
+getSandboxAccessiblePaths(const std::filesystem::path& sandboxExecutablePath)
+{
+    auto paths = TfStringTokenize(getPlugInfoVar("SandboxLibraryPath"), ":");
+    // The host may be Python outside the application bundle; use the worker's layout.
+    for (auto& path : paths) {
+        path = (sandboxExecutablePath.parent_path() / path).lexically_normal().string();
+    }
+    paths.push_back(getUnsafePluginRoot().string());
+    paths.push_back(sandboxExecutablePath.parent_path().parent_path().string());
+    return TfStringJoin(paths, ":");
+}
+
 }
 UsdSandboxProxyFileFormat::UsdSandboxProxyFileFormat()
   : SdfFileFormat(UsdSandboxProxyFileFormatTokens->Id,
@@ -360,13 +256,70 @@ UsdSandboxProxyFileFormat::UsdSandboxProxyFileFormat()
 
 UsdSandboxProxyFileFormat::~UsdSandboxProxyFileFormat() {}
 
+// Field name -> SdfMetadata "type" for every field forwarded into the proxy plugInfo from the
+// sandboxed formats (aggregated at build time; see AddUsdFileformat.cmake). Read back here so the
+// proxy can compose authored values into FileFormatArguments and forward them across the sandbox
+// boundary -- the real plugin runs only inside the child and never sees the composing prim.
+static std::map<std::string, std::string>
+getSandboxedMetadataFields()
+{
+    std::map<std::string, std::string> fields;
+    if (!sThisPlugin) {
+        return fields;
+    }
+    JsObject info = sThisPlugin->GetMetadata();
+    auto it = info.find("SdfMetadata");
+    if (it == info.end() || !it->second.IsObject()) {
+        return fields;
+    }
+    for (const auto& entry : it->second.GetJsObject()) {
+        std::string type = "string";
+        if (entry.second.IsObject()) {
+            const JsObject& def = entry.second.GetJsObject();
+            auto t = def.find("type");
+            if (t != def.end() && t->second.Is<std::string>()) {
+                type = t->second.GetString();
+            }
+        }
+        fields[entry.first] = type;
+    }
+    return fields;
+}
+
 void
 UsdSandboxProxyFileFormat::ComposeFieldsForFileFormatArguments(
   const std::string& assetPath,
   const PcpDynamicFileFormatContext& context,
   FileFormatArguments* args,
   VtValue* dependencyContextData) const
-{}
+{
+    // Compose each sandboxed metadata field authored on the composing prim into args, dispatching
+    // by its declared SdfMetadata type. These args are forwarded to the sandbox in Read().
+    for (const auto& field : getSandboxedMetadataFields()) {
+        const TfToken token(field.first);
+        const std::string& type = field.second;
+        if (type == "bool") {
+            argComposeBool(context, args, token, DEBUG_TAG);
+        } else if (type == "float") {
+            argComposeFloat(context, args, token, DEBUG_TAG);
+        } else if (type == "float[]") {
+            argComposeFloatArray(context, args, token, DEBUG_TAG);
+        } else {
+            argComposeString(context, args, token, DEBUG_TAG);
+        }
+    }
+}
+
+bool
+UsdSandboxProxyFileFormat::CanFieldChangeAffectFileFormatArguments(
+  const TfToken& field,
+  const VtValue& oldValue,
+  const VtValue& newValue,
+  const VtValue& dependencyContextData) const
+{
+    // A change to any forwarded field must re-cook the layer (re-run ComposeFields).
+    return getSandboxedMetadataFields().count(field.GetString()) > 0;
+}
 
 bool
 UsdSandboxProxyFileFormat::CanRead(const std::string& filePath) const
@@ -506,26 +459,30 @@ scrubImportedLayer(const PXR_NS::SdfLayerRefPtr& tempLayer)
 
     // Reference routing: keep sandbox-routed values, quarantine everything else.
     SandboxAssetCache& cache = SandboxAssetCache::GetInstance();
-    FindAndModifyAssetPaths(tempLayer, [&](const std::string& authoredPath, std::string& newName) {
-        if (IsQuarantined(authoredPath)) {
-            return false; // already inert -- never nest
-        }
-        if (TfStringStartsWith(authoredPath, "InMemory://")) {
-            return false; // routes to InMemoryResolver
-        }
-        // A package-relative reference with a cache hit routes to SandboxProxyResolver; its bytes
-        // crossed the boundary. A cache hit on a plain/absolute key does NOT qualify -- it would
-        // resolve through the host default resolver -- so it is quarantined below.
-        if (ArIsPackageRelativePath(authoredPath) && cache.FindCachedAsset(authoredPath)) {
-            return false;
-        }
-        newName = QuarantineReference(authoredPath);
-        // newName is the BadAsset://<base64url> form -- safe to log (no raw attacker bytes).
-        TF_WARN("(HOST) Quarantined unmarshalled reference (asset did not cross the sandbox "
-                "boundary): %s",
-                newName.c_str());
-        return true;
-    });
+    FindAndModifyAssetPaths(
+      tempLayer,
+      [&](const std::string& authoredPath,
+          const std::string& /*resolvedPath*/,
+          std::string& newName) {
+          if (IsQuarantined(authoredPath)) {
+              return false; // already inert -- never nest
+          }
+          if (TfStringStartsWith(authoredPath, "InMemory://")) {
+              return false; // routes to InMemoryResolver
+          }
+          // A package-relative reference with a cache hit routes to SandboxProxyResolver; its bytes
+          // crossed the boundary. A cache hit on a plain/absolute key does NOT qualify -- it would
+          // resolve through the host default resolver -- so it is quarantined below.
+          if (ArIsPackageRelativePath(authoredPath) && cache.FindCachedAsset(authoredPath)) {
+              return false;
+          }
+          newName = QuarantineReference(authoredPath);
+          // newName is the BadAsset://<base64url> form -- safe to log (no raw attacker bytes).
+          TF_WARN("(HOST) Quarantined unmarshalled reference (asset did not cross the sandbox "
+                  "boundary): %s",
+                  newName.c_str());
+          return true;
+      });
 
     return true;
 }
@@ -552,49 +509,35 @@ UsdSandboxProxyFileFormat::Read(PXR_NS::SdfLayer* layer,
 
     HostProtocol protocol;
 
-    // TODO: This will need to be refactored. This was initially setup for absolute pathing but
-    // all of these paths need to be relative for package builds. We need to either find these
-    // paths at runtime or we need to make sure relative paths are being set to SandboxLibraryPath
-    // at build time. Baked paths only work for local builds. This will prevent us from releasing
-    // standalone packages of file formats.
-    std::string sandboxAccessiblePaths = getPlugInfoVar("SandboxLibraryPath") + ":" +
-                                         getUnsafePluginRoot().string() + ":" +
-                                         getExecutableDirectory().parent_path().string();
+    std::string sandboxAccessiblePaths = getSandboxAccessiblePaths(_sandboxExecutablePath);
 
     // Resolve symlinks (e.g. /var -> /private/var on macOS) so the path the sandboxed worker
     // reads matches the canonical path the sandbox profile grants access to.
     const std::string canonicalizedPath = canonicalizeSandboxIoPath(resolvedPath);
 
-    hardening::LaunchHardening hardeningArgs = hardening::BuildLaunchHardening(
-      { canonicalizedPath, sandboxAccessiblePaths, /*isExport=*/false });
+    hardening::LaunchHardeningArgs hardeningInputs{ canonicalizedPath,
+                                                    sandboxAccessiblePaths,
+                                                    /*isExport=*/false };
+    hardeningInputs.proxyPluginPath = _proxyPluginPath.string();
+    hardeningInputs.unsafePluginRoot = _unsafePluginRoot.string();
+    hardening::LaunchHardening hardeningArgs = hardening::BuildLaunchHardening(hardeningInputs);
 
     std::string processName = _sandboxExecutablePath.string();
     TF_DEBUG_MSG(
       FILE_FORMAT_SANDBOXPROXY, "(HOST) Creating process named %s\n", processName.c_str());
 
-    {
-        // This replaces the proxy plugin's entry in the PXR_PLUGINPATH_NAME environment
-        // variable with the sandboxed plugins entry, so the sandboxed process can find the unsafe
-        // plugins and not find the proxy plugin. This is reverted when the object is destructed,
-        // when it goes out of scope after the sandboxed process is launched with the necessary
-        // environment.
-        ScopedPluginPathOverride pluginPathScope(_proxyPluginPath.string(),
-                                                 _unsafePluginRoot.string());
-
-        if (!protocol.LaunchProcess(processName,
-                                    canonicalizedPath,
-                                    _unsafePluginRoot.string(),
-                                    /*isExport=*/false,
-                                    hardeningArgs.preExecHook,
-                                    hardeningArgs.commandPrefix)) {
-            TF_WARN("(HOST) Failed to launch unsafe process.");
-            return false;
-        } else {
-            hostSetupWatch.Stop();
-            TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
-                         "(HOST) Launched unsafe Process. Init and Launch duration: %ld\n",
-                         static_cast<long int>(hostSetupWatch.GetMilliseconds()));
-        }
+    if (!protocol.LaunchProcess(processName,
+                                canonicalizedPath,
+                                _unsafePluginRoot.string(),
+                                /*isExport=*/false,
+                                hardeningArgs)) {
+        TF_WARN("(HOST) Failed to launch unsafe process.");
+        return false;
+    } else {
+        hostSetupWatch.Stop();
+        TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
+                     "(HOST) Launched unsafe Process. Init and Launch duration: %ld\n",
+                     static_cast<long int>(hostSetupWatch.GetMilliseconds()));
     }
 
     // Send and wait for conversion data
@@ -608,12 +551,28 @@ UsdSandboxProxyFileFormat::Read(PXR_NS::SdfLayer* layer,
     TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY, "(HOST) Writing file format arguments to pipe\n");
     std::map<std::string, std::string> fileFormatArgs = layer->GetFileFormatArguments();
 
-    // assetsPath is processed on the host, not sent to the sandbox. If set, it indicates where
-    // to write image data during import; the sandboxed process cannot output images directly.
+    // assetsPath (and the deprecated per-format "<fmt>AssetsPath" aliases composed from prim
+    // metadata, e.g. objAssetsPath/fbxAssetsPath) indicate where to write image data during
+    // import. The sandboxed process can't write image files, so the host captures the path here,
+    // strips these args before forwarding, and extracts the images itself below. Matching the
+    // native plugins, a per-format alias takes precedence over the universal "assetsPath".
     std::string assetsPath = "";
-    if (fileFormatArgs.find(kAssetsPathArg) != fileFormatArgs.end()) {
-        assetsPath = fileFormatArgs[kAssetsPathArg];
-        fileFormatArgs.erase(kAssetsPathArg);
+    for (auto it = fileFormatArgs.begin(); it != fileFormatArgs.end();) {
+        const std::string& key = it->first;
+        const bool isUniversal = (key == kAssetsPathArg);
+        const bool isAlias = key.size() > kAssetsPathAliasSuffix.size() &&
+                             key.compare(key.size() - kAssetsPathAliasSuffix.size(),
+                                         kAssetsPathAliasSuffix.size(),
+                                         kAssetsPathAliasSuffix) == 0;
+        if (isUniversal || isAlias) {
+            // Per-format alias wins over the universal arg.
+            if (isAlias || assetsPath.empty()) {
+                assetsPath = it->second;
+            }
+            it = fileFormatArgs.erase(it);
+        } else {
+            ++it;
+        }
     }
 
     // Host-side policy: lift the cap on the worker-reported asset size for legitimate large
@@ -638,7 +597,7 @@ UsdSandboxProxyFileFormat::Read(PXR_NS::SdfLayer* layer,
     TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
                  "(HOST) Received assets size: %zu. Initializing shared memory.\n",
                  assetsSize);
-    if (!protocol.InitializeSharedMemory(hardening::GetShmNamePrefix(), assetsSize)) {
+    if (!protocol.InitializeSharedMemory(assetsSize)) {
         TF_WARN("(HOST) Failed to communicate size and allocate shared memory.");
         return false;
     }
@@ -659,55 +618,66 @@ UsdSandboxProxyFileFormat::Read(PXR_NS::SdfLayer* layer,
     // Read the assets from the binary data and add them to the cache
     AssetReader assetReader(protocol.GetSharedMemory());
     if (!assetReader.ProcessAssetsFromSharedMemory(
-          [](const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset) {
+          [](const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset) -> bool {
               if (path == inMemoryURI) {
                   // This is the USDC data - copy it to InMemoryResolver
-                  auto writableAsset = ArGetResolver().OpenAssetForWrite(
-                    ArResolvedPath(path), ArResolver::WriteMode::Replace);
+                  std::shared_ptr<ArWritableAsset> writableAsset =
+                    ArGetResolver().OpenAssetForWrite(ArResolvedPath(path),
+                                                      ArResolver::WriteMode::Replace);
 
                   // TODO: REMOVE THIS ADDITIONAL COPY SOMEHOW!!
                   // Do we have to read the ArAsset into a writeable asset? Can we just add the
                   // ArAsset directly into the InMemoryResolver? We could use
                   // InMemoryResolver::SetData to set the data directly, but then we need to cast
                   // the resolver. What are the best alternatives?
-                  if (writableAsset) {
-                      // Read all data from the source asset
-                      size_t size = asset->GetSize();
-                      std::vector<char> buffer(size);
-                      asset->Read(buffer.data(), size, 0);
-
-                      // Write to InMemoryResolver
-                      writableAsset->Write(buffer.data(), size, 0);
-
-                      // TODO: Currently, inMemoryWritableAsset::Close always returns false, so this
-                      // warning is emitted without being helpful. Uncomment this when that function
-                      // properly returns true or false.
-                      // if (!writableAsset->Close()) {
-                      //     TF_WARN(
-                      //       "(HOST) Failed to close USD writable asset while extracting \"%s\"
-                      //       from " "shared memory.", path.c_str());
-                      // }
-                  } else {
+                  if (!writableAsset) {
                       TF_WARN("(HOST) Failed to open USD writable asset for extracting \"%s\" from "
                               "shared memory.",
                               path.c_str());
+                      return false;
                   }
-              } else {
-                  // Texture assets - add to cache
-                  SandboxAssetCache& sandboxAssetCache = SandboxAssetCache::GetInstance();
-                  sandboxAssetCache.AddImageToCache(path, asset);
+
+                  // Read all data from the source asset
+                  size_t size = asset->GetSize();
+                  if (size == 0) {
+                      TF_WARN("(HOST) USD asset \"%s\" extracted from shared memory is empty.",
+                              path.c_str());
+                      return false;
+                  }
+                  std::vector<char> buffer(size);
+                  asset->Read(buffer.data(), size, 0);
+
+                  // Write to InMemoryResolver
+                  writableAsset->Write(buffer.data(), size, 0);
+
+                  // TODO: Currently, inMemoryWritableAsset::Close always returns false, so this
+                  // warning is emitted without being helpful. Uncomment this when that function
+                  // properly returns true or false.
+                  // if (!writableAsset->Close()) {
+                  //     TF_WARN(
+                  //       "(HOST) Failed to close USD writable asset while extracting \"%s\"
+                  //       from " "shared memory.", path.c_str());
+                  // }
+                  return true;
               }
-          })) { // if (!ProcessAssetsFromSharedMemory)
-        TF_WARN("(HOST) Error reading assets from shared memory.");
+              // Texture assets - add to cache
+              SandboxAssetCache& sandboxAssetCache = SandboxAssetCache::GetInstance();
+              sandboxAssetCache.AddImageToCache(path, asset);
+              return true;
+          },
+          inMemoryURI)) { // if (!ProcessAssetsFromSharedMemory)
+        TF_WARN("(HOST) Shared-memory transfer failed and no asset could be recovered.");
         return false;
     }
 
     importWatch.Start();
     SdfLayerRefPtr tempLayer = SdfLayer::FindOrOpen(inMemoryURI);
     if (!tempLayer) {
-        TF_CODING_ERROR(
-          "(HOST) Failed to load USD data with specified InMemory URI: %s. This error should have "
-          "been caught earlier, when the asset was created in the sandbox.\n",
+        // The main USD layer did not arrive intact over shared memory (e.g. missing or an
+        // out-of-range payload).
+        TF_RUNTIME_ERROR(
+          "(HOST) Failed to load the main USD layer for InMemory URI \"%s\" after shared-memory "
+          "transfer.\n",
           inMemoryURI.c_str());
         return false;
     }
@@ -725,8 +695,10 @@ UsdSandboxProxyFileFormat::Read(PXR_NS::SdfLayer* layer,
     }
 
     if (!assetsPath.empty()) {
-        std::function<bool(const std::string&, std::string&)> createAssetPath =
-          [&](const std::string& authoredPath, std::string& newName) {
+        std::function<bool(const std::string&, const std::string&, std::string&)> createAssetPath =
+          [&](const std::string& authoredPath,
+              const std::string& /*resolvedPath*/,
+              std::string& newName) {
               // A quarantined reference is inert and must never be resolved or written; the scrub
               // pass already neutralized it. (It would also be a cache miss below, but guard the
               // invariant explicitly against future edits.)
@@ -840,14 +812,7 @@ UsdSandboxProxyFileFormat::WriteToFile(const SdfLayer& layer,
 
     hostSetupWatch.Start();
 
-    // TODO: This will need to be refactored. This was initially setup for absolute pathing but
-    // all of these paths need to be relative for package builds. We need to either find these
-    // paths at runtime or we need to make sure relative paths are being set to SandboxLibraryPath
-    // at build time. Baked paths only work for local builds. This will prevent us from releasing
-    // standalone packages of file formats.
-    std::string sandboxAccessiblePaths = getPlugInfoVar("SandboxLibraryPath") + ":" +
-                                         getUnsafePluginRoot().string() + ":" +
-                                         getExecutableDirectory().parent_path().string();
+    std::string sandboxAccessiblePaths = getSandboxAccessiblePaths(_sandboxExecutablePath);
 
     std::string processName = _sandboxExecutablePath.string();
 
@@ -864,12 +829,71 @@ UsdSandboxProxyFileFormat::WriteToFile(const SdfLayer& layer,
     }
     modifiedLayer->TransferContent(layerHandle);
 
+    // Rendered procedural textures keyed by their generated InMemory:// name; passed to
+    // GetArAssets below.
+    std::unordered_map<std::string, std::shared_ptr<ArAsset>> precomputedAssets;
+    // Every InMemory:// name assigned so far, materialized or byte-backed.
+    std::unordered_set<std::string> usedNames;
+    // Maps an authored path to the InMemory:// name already assigned to it.
+    std::unordered_map<std::string, std::string> assignedNameByAuthored;
+
+    // Combines a base path and extension into an InMemory:// name, disambiguating against
+    // usedNames with a "_2", "_3", ... suffix inserted before the extension.
+    auto uniqueInMemoryName = [&](const std::string& base, const std::string& ext) {
+        std::string suffix = ext.empty() ? std::string() : "." + ext;
+        std::string name = "InMemory://" + base + suffix;
+        // base.ext first; while that name is taken, bump the numeric suffix (base_2.ext, ...).
+        int nextSuffix = 2;
+        while (usedNames.count(name)) {
+            name = "InMemory://" + base + "_" + std::to_string(nextSuffix) + suffix;
+            ++nextSuffix;
+        }
+        return name;
+    };
+
     // Lambda to modify USD asset names to have InMemory:// prefix
-    std::function<bool(const std::string&, std::string&)> createInMemoryAssetName =
-      [](const std::string& authoredPath, std::string& newName) {
+    std::function<bool(const std::string&, const std::string&, std::string&)>
+      createInMemoryAssetName = [&](const std::string& authoredPath,
+                                    const std::string& resolvedPath,
+                                    std::string& newName) {
+          // Already assigned a name, materialized or byte-backed; reuse it.
+          auto a = assignedNameByAuthored.find(authoredPath);
+          if (a != assignedNameByAuthored.end()) {
+              newName = a->second;
+              return true;
+          }
+
+          // materializeProceduralImage renders a procedural texture to image bytes from its
+          // resolved path, so they can cross into the sandbox (procedural assets aren't otherwise
+          // resolvable here). A byte-backed asset already has its bytes and returns false, falling
+          // through to the path below.
+          std::vector<uint8_t> bytes;
+          std::string ext;
+          if (adobe::usd::materializeProceduralImage(resolvedPath, bytes, ext)) {
+              std::string base = TfStringGetBeforeSuffix(
+                TfGetBaseName(adobe::usd::extractFilePathFromAssetPath(authoredPath)));
+              if (base.empty()) {
+                  base = "texture";
+              }
+              newName = uniqueInMemoryName(base, ext);
+
+              // Keep the rendered bytes alive via a shared_ptr<vector> and hand FromBuffer an
+              // aliased const char* view -- avoids copying the image data.
+              auto owned = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+              std::shared_ptr<const char> data(owned, reinterpret_cast<const char*>(owned->data()));
+              precomputedAssets[newName] = ArInMemoryAsset::FromBuffer(data, owned->size());
+              usedNames.insert(newName);
+              assignedNameByAuthored[authoredPath] = newName;
+              return true;
+          }
+
           // Update the asset reference to be the packaged asset name
           auto [outerPath, innerPath] = ArSplitPackageRelativePathInner(authoredPath);
-          newName = "InMemory://" + (!innerPath.empty() ? innerPath : authoredPath);
+          std::string assetName = !innerPath.empty() ? innerPath : authoredPath;
+          newName =
+            uniqueInMemoryName(TfStringGetBeforeSuffix(assetName), TfStringGetSuffix(assetName));
+          usedNames.insert(newName);
+          assignedNameByAuthored[authoredPath] = newName;
 
           return true;
       };
@@ -890,12 +914,16 @@ UsdSandboxProxyFileFormat::WriteToFile(const SdfLayer& layer,
     modifiedLayer->Export(inMemoryURI);
 
     // Get the ArAssets themselves and write them to shared memory
-    AssetMap arAssets = GetArAssets(assets);
+    AssetMap arAssets = GetArAssets(assets, precomputedAssets);
 
     HostProtocol protocol;
 
-    hardening::LaunchHardening hardeningArgs = hardening::BuildLaunchHardening(
-      { absoluteFilename, sandboxAccessiblePaths, /*isExport=*/true });
+    hardening::LaunchHardeningArgs hardeningInputs{ absoluteFilename,
+                                                    sandboxAccessiblePaths,
+                                                    /*isExport=*/true };
+    hardeningInputs.proxyPluginPath = _proxyPluginPath.string();
+    hardeningInputs.unsafePluginRoot = _unsafePluginRoot.string();
+    hardening::LaunchHardening hardeningArgs = hardening::BuildLaunchHardening(hardeningInputs);
 
     // Build the asset writer against the protocol's shared memory (payload written after Create).
     AssetWriter assetWriter(protocol.GetSharedMemory(), arAssets);
@@ -910,28 +938,18 @@ UsdSandboxProxyFileFormat::WriteToFile(const SdfLayer& layer,
     TF_DEBUG_MSG(
       FILE_FORMAT_SANDBOXPROXY, "(HOST) Creating process named %s\n", processName.c_str());
 
-    {
-        // This replaces the proxy plugin's entry in the PXR_PLUGINPATH_NAME environment
-        // variable with the sandboxed plugins entry, so the sandboxed process can find the unsafe
-        // plugins and not find the proxy plugin. This is reverted when the object is destructed,
-        // when it goes out of scope after the sandboxed process is launched with the necessary
-        // environment.
-        ScopedPluginPathOverride pluginPathScope(_proxyPluginPath.string(),
-                                                 _unsafePluginRoot.string());
-        if (!protocol.LaunchProcess(processName,
-                                    absoluteFilename,
-                                    _unsafePluginRoot.string(),
-                                    /*isExport=*/true,
-                                    hardeningArgs.preExecHook,
-                                    hardeningArgs.commandPrefix)) {
-            TF_WARN("(HOST) Failed to launch unsafe process.");
-            return false;
-        } else {
-            hostSetupWatch.Stop();
-            TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
-                         "(HOST) Launched unsafe Process. Init and Launch duration: %ld\n",
-                         static_cast<long int>(hostSetupWatch.GetMilliseconds()));
-        }
+    if (!protocol.LaunchProcess(processName,
+                                absoluteFilename,
+                                _unsafePluginRoot.string(),
+                                /*isExport=*/true,
+                                hardeningArgs)) {
+        TF_WARN("(HOST) Failed to launch unsafe process.");
+        return false;
+    } else {
+        hostSetupWatch.Stop();
+        TF_DEBUG_MSG(FILE_FORMAT_SANDBOXPROXY,
+                     "(HOST) Launched unsafe Process. Init and Launch duration: %ld\n",
+                     static_cast<long int>(hostSetupWatch.GetMilliseconds()));
     }
 
     // Export fileformat args flow to the worker.
@@ -945,7 +963,7 @@ UsdSandboxProxyFileFormat::WriteToFile(const SdfLayer& layer,
     // ReceiveAndConnectSharedMemory until AnnounceSharedMemory, so it cannot read partial data
     TF_DEBUG_MSG(
       FILE_FORMAT_SANDBOXPROXY, "(HOST) Creating shared memory with size %zu.\n", assetsSize);
-    if (!protocol.CreateSharedMemory(hardening::GetShmNamePrefix(), assetsSize)) {
+    if (!protocol.CreateSharedMemory(assetsSize)) {
         TF_WARN("(HOST) Failed to allocate shared memory.");
         return false;
     }

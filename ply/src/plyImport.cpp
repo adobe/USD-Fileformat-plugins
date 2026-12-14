@@ -85,6 +85,22 @@ private:
     std::vector<float> scratchData;
     std::vector<float>* dataPtr = nullptr;
 };
+
+// Consume a property group all-or-nothing. If some but not all of the group's pointers are set,
+// warn and drop the whole group so the consumer never dereferences a missing sibling. Each call
+// passes a homogeneous set of pointers (all normals are float, all colors unsigned char, ...), so
+// the pointer type is deduced per call.
+template<typename... Ptrs>
+void
+dropIfIncompleteGroup(const char* what, Ptrs*&... ptrs)
+{
+    const bool anySet = (... || (ptrs != nullptr));
+    const bool allSet = (... && (ptrs != nullptr));
+    if (anySet && !allSet) {
+        TF_WARN("Skipping %s", what);
+        ((ptrs = nullptr), ...);
+    }
+}
 } // namespace
 
 bool
@@ -169,12 +185,20 @@ importPly(const ImportPlyOptions& options, PLYData& ply, UsdData& usd)
         } catch (std::exception& e) {
             TF_DEBUG_MSG(FILE_FORMAT_PLY, "Invalid normal data: %s\n", e.what());
         }
+        // Normals are consumed as a group: skip the whole group unless all of nx/ny/nz are
+        // present, otherwise the consumer would dereference the missing siblings and crash.
+        dropIfIncompleteGroup(
+          "normals: PLY declares only some of nx/ny/nz (all three required)", nx, ny, nz);
         try {
             u = uLoader.getPropertyDataPtr(element, "texture_u");
             v = vLoader.getPropertyDataPtr(element, "texture_v");
         } catch (std::exception& e) {
             TF_DEBUG_MSG(FILE_FORMAT_PLY, "Invalid uv data: %s\n", e.what());
         }
+        // Texture coordinates are consumed as a group: skip unless both texture_u and texture_v
+        // are present, otherwise the consumer would dereference the missing sibling and crash.
+        dropIfIncompleteGroup(
+          "uvs: PLY declares only one of texture_u/texture_v (both required)", u, v);
         try {
             r = getPropertyDataPtr<unsigned char>(element, "red");
             g = getPropertyDataPtr<unsigned char>(element, "green");
@@ -182,6 +206,10 @@ importPly(const ImportPlyOptions& options, PLYData& ply, UsdData& usd)
         } catch (std::exception& e) {
             TF_DEBUG_MSG(FILE_FORMAT_PLY, "Invalid color data: %s\n", e.what());
         }
+        // Colors are consumed as a group: skip the whole group unless all of red/green/blue are
+        // present, otherwise the consumer would dereference the missing siblings and crash.
+        dropIfIncompleteGroup(
+          "colors: PLY declares only some of red/green/blue (all three required)", r, g, b);
         try {
             a = getPropertyDataPtr<unsigned char>(element, "alpha");
         } catch (std::exception& e) {
@@ -291,6 +319,14 @@ importPly(const ImportPlyOptions& options, PLYData& ply, UsdData& usd)
                  "Importing as points: %s, width: %f\n",
                  mesh.asPoints ? "true" : "false",
                  options.pointWidth);
+
+    // A PLY with no usable vertex element (e.g. a 'face' element but no 'vertex') leaves the
+    // position pointers null: the outer catch above swallows the missing-element exception and
+    // falls through, so guard here before dereferencing rather than crashing on ->size().
+    if (!positionsX || !positionsY || !positionsZ) {
+        TF_WARN("Skipping PLY mesh: missing or incomplete vertex position data (x/y/z required)");
+        return false;
+    }
 
     mesh.points.resize(positionsX->size());
     for (size_t i = 0; i < mesh.points.size(); i++) {

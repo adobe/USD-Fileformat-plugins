@@ -16,6 +16,7 @@ governing permissions and limitations under the License.
 #include <sandbox/resolver/inMemoryWritableAsset.h>
 
 #include <ipc/sharedMemory.h>
+#include <serialization/boundsCheck.h>
 
 #include <pxr/base/tf/diagnostic.h>
 #include <pxr/base/tf/fileUtils.h>
@@ -26,11 +27,7 @@ using namespace PXR_NS;
 
 AssetReader::AssetReader(ipc::SharedMemory& shm)
   : _shm(shm)
-{
-    if (!_ReadTableOfContentsIntoCache()) {
-        TF_WARN("ERROR: Failed to read table of contents from shared memory\n");
-    }
-}
+{}
 
 std::shared_ptr<PXR_NS::ArAsset>
 AssetReader::ReadAssetFromSharedMemory(const std::string& path)
@@ -47,7 +44,7 @@ AssetReader::ReadAssetFromSharedMemory(const std::string& path)
 
     // Reject sizes that don't fit in shared memory before attempting to allocate the buffer
     const size_t shmSize = _shm.GetSize();
-    if (assetOffset > shmSize || assetSize > shmSize - assetOffset) {
+    if (!serialization::IsValidRange(assetOffset, assetSize, shmSize)) {
         TF_WARN("ERROR: Asset \"%s\" with size %zu at offset %zu exceeds shared memory size %zu",
                 path.c_str(),
                 assetSize,
@@ -78,21 +75,48 @@ AssetReader::ReadAssetFromSharedMemory(const std::string& path)
 
 bool
 AssetReader::ProcessAssetsFromSharedMemory(
-  std::function<void(const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset)>
-    processAssetCallback)
+  std::function<bool(const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset)>
+    processAssetCallback,
+  const std::string& requiredPath)
 {
-    if (_tableOfContents.assetPathsAndInfo.empty()) {
-        TF_WARN("Warning: No assets found while reading from shared memory\n");
-        return true;
+    // Read the table of contents up front. If it can't be read, nothing -- not even the
+    // required asset -- can be transferred.
+    if (!_ReadTableOfContentsIntoCache()) {
+        TF_RUNTIME_ERROR("Failed to read the shared-memory table of contents\n");
+        return false;
     }
 
+    // The required asset (the main USD) is mandatory: it must read AND process successfully
+    // before any other asset is touched, so a failure can neither leave partial state behind
+    // nor fall through to a stale layer. Everything else is best-effort.
+    if (requiredPath.empty()) {
+        TF_CODING_ERROR("ProcessAssetsFromSharedMemory requires a non-empty required "
+                        "asset path.");
+        return false;
+    }
+    std::shared_ptr<ArAsset> requiredAsset = ReadAssetFromSharedMemory(requiredPath);
+    if (!requiredAsset || !processAssetCallback(requiredPath, requiredAsset)) {
+        TF_RUNTIME_ERROR("Required asset \"%s\" was not transferred; aborting.\n",
+                         requiredPath.c_str());
+        return false;
+    }
+
+    // Dependencies (e.g. textures): a single failure must not sink the transfer -- warn,
+    // skip, continue. Matches unsandboxed behavior where a missing texture is non-fatal.
     for (const auto& [path, _] : _tableOfContents.assetPathsAndInfo) {
-        std::shared_ptr<ArAsset> asset = ReadAssetFromSharedMemory(path);
-        if (!asset) {
-            TF_WARN("ERROR: Failed to read asset from binary data for path: %s", path.c_str());
-            return false;
+        if (path == requiredPath) {
+            continue;
         }
-        processAssetCallback(path, asset);
+        std::shared_ptr<ArAsset> dependencyAsset = ReadAssetFromSharedMemory(path);
+        if (!dependencyAsset) {
+            TF_WARN("Skipping dependency that failed to read from shared memory: %s\n",
+                    path.c_str());
+            continue;
+        }
+        if (!processAssetCallback(path, dependencyAsset)) {
+            TF_WARN("Skipping dependency that failed to process: %s\n", path.c_str());
+            continue;
+        }
     }
     return true;
 }
@@ -190,7 +214,7 @@ AssetReader::_ReadAndResizeString(std::string& string, size_t& bytesRead)
 
     // Reject lengths that don't fit in shared memory before attempting to allocate the buffer
     const size_t shmSize = _shm.GetSize();
-    if (bytesRead > shmSize || dataSize > shmSize - bytesRead) {
+    if (!serialization::IsValidRange(bytesRead, dataSize, shmSize)) {
         TF_WARN("ERROR: Declared string size %zu at offset %zu exceeds shared memory size %zu",
                 dataSize,
                 bytesRead,

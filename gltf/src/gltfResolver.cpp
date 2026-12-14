@@ -53,7 +53,7 @@ GltfResolver::readCache(const std::string& resolvedPath, std::vector<ImageAsset>
     options.importGeometry = false;
     options.importMaterials = true;
     options.importImages = true;
-    importGltf(options, gltf, usd, resolvedPath);
+    VOID_GUARD(importGltf(options, gltf, usd, resolvedPath), "Error translating glTF to USD\n");
 
     images = std::move(usd.images);
 }

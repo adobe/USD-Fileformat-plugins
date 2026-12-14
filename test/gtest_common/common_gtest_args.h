@@ -15,7 +15,8 @@ governing permissions and limitations under the License.
 #include <string>
 #include <vector>
 
-// default when run directly from the command line and parameters aren't passed in
+// default when run directly from the command line
+// and parameters aren't passed in
 #ifdef TEST_ASSETS_DIR
 inline std::string assetDir = TEST_ASSETS_DIR;
 #else

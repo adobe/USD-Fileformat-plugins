@@ -51,6 +51,7 @@ governing permissions and limitations under the License.
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -407,6 +408,127 @@ findTextureCoordinatePrimvars(const UsdGeomPrimvarsAPI& api)
     return texCoordPrimvarNames;
 }
 
+// Validates that a mesh's topology arrays are self-consistent before any downstream geometry
+// processing (triangulation, vertex-interpolation expansion, subset remapping). A crafted USD can
+// declare face vertex counts whose sum does not match the number of face vertex indices, or
+// indices that fall outside the points array; both lead to out-of-bounds reads in the shared
+// geometry helpers. Rejecting here closes the vector for every geometry sink at once.
+static bool
+validateMeshTopology(const Mesh& mesh)
+{
+    const size_t numPoints = mesh.points.size();
+
+    // Reuse the shared, tested checkIndexRange() helper for both range checks (and the
+    // face-vertex-count sum) rather than hand-rolling the loops. This is deliberately not a call to
+    // verifyTopology(): that runs later, on a different contract (it accumulates structured Issues
+    // rather than rejecting), and enforces stricter invariants than memory-safety needs here (face
+    // vertex count >= 3, and indices covering *all* points), which would reject
+    // degenerate-but-safe meshes this early gate must still let through to the geometry sinks.
+    std::vector<size_t> invalidIndices;
+    int foundMinValue = 0;
+    int foundMaxValue = 0;
+
+    // Face vertex counts must be non-negative. checkIndexRange over [0, INT_MAX) both flags any
+    // negative count and returns the sum (valid because the range check guarantees non-negativity),
+    // matching the size_t accumulation used by the geometry helpers.
+    size_t faceVertexCountSum = 0;
+    if (!checkIndexRange(mesh.faces,
+                         0,
+                         std::numeric_limits<int>::max(),
+                         foundMinValue,
+                         foundMaxValue,
+                         invalidIndices,
+                         &faceVertexCountSum)) {
+        TF_WARN("Invalid mesh %s: %zu negative face vertex count(s), e.g. value %d",
+                mesh.name.c_str(),
+                invalidIndices.size(),
+                foundMinValue);
+        return false;
+    }
+    if (faceVertexCountSum != mesh.indices.size()) {
+        TF_WARN("Invalid mesh %s: face vertex counts sum (%zu) does not match face vertex indices "
+                "size (%zu)",
+                mesh.name.c_str(),
+                faceVertexCountSum,
+                mesh.indices.size());
+        return false;
+    }
+
+    // Every face vertex index must reference a real point: [0, numPoints). Indices are int, so
+    // clamp the exclusive upper bound to INT_MAX to avoid narrowing a >INT_MAX point count into a
+    // negative/wrapped int (no int index could exceed INT_MAX anyway).
+    const int maxIndexExclusive = numPoints > static_cast<size_t>(std::numeric_limits<int>::max())
+                                    ? std::numeric_limits<int>::max()
+                                    : static_cast<int>(numPoints);
+    if (!checkIndexRange(
+          mesh.indices, 0, maxIndexExclusive, foundMinValue, foundMaxValue, invalidIndices)) {
+        TF_WARN("Invalid mesh %s: %zu face vertex index(es) out of range [0, %zu)",
+                mesh.name.c_str(),
+                invalidIndices.size(),
+                numPoints);
+        return false;
+    }
+    return true;
+}
+
+// A mesh is added to the cache (and referenced by its node / skinning target) before its topology
+// is validated, so a rejected mesh cannot simply be dropped without disturbing index mappings.
+// Clearing its topology in place makes the still-referenced mesh harmless: no downstream sink
+// (triangulation, interpolation expansion, subset remapping, exporters) can consume poisoned data.
+static void
+neutralizeRejectedMesh(Mesh& mesh)
+{
+    mesh.faces.clear();
+    mesh.indices.clear();
+    mesh.points.clear();
+    mesh.subsets.clear();
+    // On the readSkelRoot path, readSkinData() populates the skinning arrays (joints, weights,
+    // influenceCount, geomBindTransform) before readMeshOrPointsData() may reject the mesh. Reset
+    // them too so a neutralized mesh doesn't keep stale skinning data sized to a topology that no
+    // longer exists. Scalars are reset to their Mesh struct defaults (influenceCount = 1 keeps any
+    // joints.size()/influenceCount arithmetic division-safe; geomBindTransform = identity).
+    mesh.joints.clear();
+    mesh.weights.clear();
+    mesh.influenceCount = 1;
+    mesh.geomBindTransform = GfMatrix4d(1.0);
+}
+
+// GeomSubset face indices come straight from the input file. Keep only those that name a face of
+// the mesh, so no consumer (triangulation's subset remap, the exporters) indexes past the face
+// arrays. Warns once per subset rather than once per bad index. The subset itself is kept, even
+// when empty, because subset material bindings are matched to subsets by position.
+static void
+filterSubsetFaces(const Mesh& mesh,
+                  const UsdPrim& subsetPrim,
+                  const VtIntArray& faces,
+                  VtIntArray& validFaces)
+{
+    const size_t faceCount = mesh.faces.size();
+    validFaces.clear();
+    validFaces.reserve(faces.size());
+    size_t outOfRangeCount = 0;
+    int firstOutOfRange = 0;
+    for (int faceIdx : faces) {
+        if (faceIdx < 0 || static_cast<size_t>(faceIdx) >= faceCount) {
+            if (outOfRangeCount == 0) {
+                firstOutOfRange = faceIdx;
+            }
+            ++outOfRangeCount;
+            continue;
+        }
+        validFaces.push_back(faceIdx);
+    }
+    if (outOfRangeCount > 0) {
+        TF_WARN("Mesh %s subset %s has %zu out-of-range face index/indices (first: %d, valid "
+                "range [0, %zu)); ignoring.",
+                mesh.name.c_str(),
+                subsetPrim.GetName().GetText(),
+                outOfRangeCount,
+                firstOutOfRange,
+                faceCount);
+    }
+}
+
 bool
 readMeshOrPointsData(ReadLayerContext& ctx, Mesh& mesh, int meshIndex, const UsdPrim& prim)
 {
@@ -424,6 +546,13 @@ readMeshOrPointsData(ReadLayerContext& ctx, Mesh& mesh, int meshIndex, const Usd
         usdMesh.GetFaceVertexCountsAttr().Get(&mesh.faces, 0);
         usdMesh.GetFaceVertexIndicesAttr().Get(&mesh.indices, 0);
         usdMesh.GetPointsAttr().Get(&mesh.points, 0);
+
+        // Reject inconsistent or out-of-range topology before any triangulation or interpolation
+        // expansion runs on it, closing the out-of-bounds-read vector for all geometry sinks.
+        if (!validateMeshTopology(mesh)) {
+            return false;
+        }
+
         usdMesh.GetSubdivisionSchemeAttr().Get(&mesh.subdivisionScheme, 0);
 
         UsdAttribute normalsAttr = usdMesh.GetNormalsAttr();
@@ -548,7 +677,9 @@ readMeshOrPointsData(ReadLayerContext& ctx, Mesh& mesh, int meshIndex, const Usd
                 const auto& material = materialBinding.ComputeBoundMaterial();
                 auto [subsetIndex, subset] = ctx.usd->addSubset(meshIndex);
                 UsdGeomSubset usdSubset = UsdGeomSubset(child);
-                usdSubset.GetIndicesAttr().Get(&subset.faces);
+                VtIntArray subsetFaces;
+                usdSubset.GetIndicesAttr().Get(&subsetFaces);
+                filterSubsetFaces(mesh, child, subsetFaces, subset.faces);
                 if (material) {
                     ctx.subsetMaterialBindings[meshIndex][subsetIndex] =
                       material.GetPath().GetString();
@@ -687,6 +818,9 @@ readMeshOrPoints(ReadLayerContext& ctx, const UsdPrim& prim, int parent)
     node.staticMeshes.push_back(meshIndex);
 
     if (!readMeshOrPointsData(ctx, mesh, meshIndex, prim)) {
+        // The mesh was already added to the cache and linked into node.staticMeshes above; clear
+        // its topology so the rejected mesh cannot feed poisoned data to any downstream sink.
+        neutralizeRejectedMesh(mesh);
         return false;
     }
 
@@ -780,7 +914,11 @@ readSkelRoot(ReadLayerContext& ctx, const UsdPrim& prim, int parent)
             if (meshPrim.IsA<UsdGeomMesh>()) {
                 auto [meshIndex, mesh] = ctx.usd->addMesh();
                 readSkinData(ctx, mesh, skinningQuery);
-                readMeshOrPointsData(ctx, mesh, meshIndex, meshPrim);
+                // Honor topology validation here too: a skinning target with invalid topology must
+                // be neutralized, not silently kept, or its poisoned arrays reach the exporters.
+                if (!readMeshOrPointsData(ctx, mesh, meshIndex, meshPrim)) {
+                    neutralizeRejectedMesh(mesh);
+                }
 
                 printMesh("layer::read", mesh, ctx.debugTag);
                 skeleton.meshSkinningTargets[i] = meshIndex;

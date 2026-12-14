@@ -44,6 +44,9 @@ endif()
 get_target_property(_tinygltf_type ${_tinygltf_aliased} TYPE)
 if(_tinygltf_type STREQUAL "INTERFACE_LIBRARY")
     target_sources(usdGltf PRIVATE "tinygltf.cpp")
+    set(_tinygltf_header_only TRUE)
+else()
+    set(_tinygltf_header_only FALSE)
 endif()
 unset(_tinygltf_aliased)
 unset(_tinygltf_type)
@@ -74,6 +77,17 @@ if(USD_FILEFORMATS_ENABLE_DRACO)
         ${CMAKE_BINARY_DIR}
     )
 endif()
+
+# Draco decoding is only actually compiled into usdGltf when tinygltf is header-only (so tinygltf.cpp
+# is built here with TINYGLTF_ENABLE_DRACO) AND the option is on. A static tinygltf carries no draco
+# symbols, so USD_FILEFORMATS_ENABLE_DRACO alone does not deliver decoding. Publish the real capability
+# as a global property so tests can gate on decoding being available, not merely requested.
+if(USD_FILEFORMATS_ENABLE_DRACO AND _tinygltf_header_only)
+    set_property(GLOBAL PROPERTY USDGLTF_DRACO_DECODE_AVAILABLE TRUE)
+else()
+    set_property(GLOBAL PROPERTY USDGLTF_DRACO_DECODE_AVAILABLE FALSE)
+endif()
+unset(_tinygltf_header_only)
 
 # Installation of plugin files mimics the file structure that USD has for plugins,
 # so it is easy to deploy it in a pre-existing USD build, if one chooses to do so.
