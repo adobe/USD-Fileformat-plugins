@@ -140,16 +140,22 @@ if (USD_FILEFORMATS_ENABLE_PLY OR USD_FILEFORMATS_ENABLE_SPZ)
 endif()
 
 if(USD_FILEFORMATS_BUILD_TESTS)
-    target_sources(fileformatUtils
-        PRIVATE
-            "include/fileformatutils/test.h"
-            "src/test.cpp"
+    # Keep GoogleTest out of the shared runtime to avoid double destruction on Linux.
+    add_library(fileformatUtilsTest STATIC
+        "include/fileformatutils/test.h"
+        "src/test.cpp"
     )
-    target_link_libraries(fileformatUtils
+    usd_plugin_compile_config(fileformatUtilsTest)
+    target_include_directories(fileformatUtilsTest
         PUBLIC
-            GTest::gtest # should separate usdutils-runtime part and usdutils-test part
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
-    
+    target_link_libraries(fileformatUtilsTest
+        PUBLIC
+            fileformatUtils
+            GTest::gtest
+    )
+
     add_subdirectory(tests)
 endif()
 
