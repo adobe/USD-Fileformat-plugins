@@ -1,0 +1,159 @@
+#usda 1.0
+(
+    defaultPrim = "Scene"
+)
+
+def Xform "Scene"
+{
+    def "Materials"
+    {
+        # Every texture reader carries a non-neutral hot-pink fallback/default.
+        def Material "FallbackTestMaterial"
+        {
+            token outputs:mtlx:surface.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/OpenPBR.outputs:out>
+
+            def NodeGraph "OpenPBR"
+            {
+                def Shader "texCoordReader"
+                {
+                    uniform token info:id = "ND_geompropvalue_vector2"
+                    string inputs:geomprop = "st"
+                    float2 outputs:out
+                }
+
+                def Shader "base_color"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @textures/color.png@
+                    float4 inputs:fallback = (1, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    color3f outputs:rgb
+                }
+
+                def Shader "occlusion"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @textures/occlusion.png@
+                    float4 inputs:fallback = (0.3, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:r
+                }
+
+                def Shader "AmbientOcclusionAsColor"
+                {
+                    uniform token info:id = "ND_convert_float_color3"
+                    float inputs:in.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/occlusion.outputs:r>
+                    color3f outputs:out
+                }
+
+                def Shader "AmbientOcclusionBaseColor"
+                {
+                    uniform token info:id = "ND_mix_color3"
+                    color3f inputs:bg.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/base_color.outputs:rgb>
+                    color3f inputs:fg.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/AmbientOcclusionAsColor.outputs:out>
+                    float inputs:mix = 0
+                    color3f outputs:out
+                }
+
+                def Shader "specular_roughness"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file = @textures/greyscale.png@
+                    float4 inputs:fallback = (0.9, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    float outputs:r
+                }
+
+                def Shader "emission_color"
+                {
+                    uniform token info:id = "ND_image_color3"
+                    asset inputs:file = @textures/color.png@
+                    color3f inputs:default = (1, 0.2, 0.7)
+                    float2 inputs:texcoord.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/texCoordReader.outputs:out>
+                    color3f outputs:out
+                }
+
+                def Shader "coat_weight_image"
+                {
+                    uniform token info:id = "ND_image_vector4"
+                    asset inputs:file = @textures/color.png@
+                    float4 inputs:default = (1, 0.2, 0.7, 1)
+                    float2 inputs:texcoord.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/texCoordReader.outputs:out>
+                    float4 outputs:out
+                }
+
+                def Shader "coat_weight"
+                {
+                    uniform token info:id = "ND_separate4_vector4"
+                    float4 inputs:in.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/coat_weight_image.outputs:out>
+                    float outputs:outy
+                }
+
+                def Shader "OpenPBR"
+                {
+                    uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                    color3f inputs:base_color.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/AmbientOcclusionBaseColor.outputs:out>
+                    float inputs:coat_weight.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/coat_weight.outputs:outy>
+                    color3f inputs:emission_color.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/emission_color.outputs:out>
+                    float inputs:specular_roughness.connect = </Scene/Materials/FallbackTestMaterial/OpenPBR/specular_roughness.outputs:r>
+                    token outputs:out
+                }
+            }
+        }
+
+        # No file authored: the reader's fallback is the only content, so it stays a constant.
+        def Material "NoFileFallbackMaterial"
+        {
+            token outputs:mtlx:surface.connect = </Scene/Materials/NoFileFallbackMaterial/OpenPBR/OpenPBR.outputs:out>
+
+            def NodeGraph "OpenPBR"
+            {
+                def Shader "texCoordReader"
+                {
+                    uniform token info:id = "ND_geompropvalue_vector2"
+                    string inputs:geomprop = "st"
+                    float2 outputs:out
+                }
+
+                def Shader "base_color"
+                {
+                    uniform token info:id = "ND_UsdUVTexture_23"
+                    float4 inputs:fallback = (1, 0.2, 0.7, 1)
+                    float2 inputs:st.connect = </Scene/Materials/NoFileFallbackMaterial/OpenPBR/texCoordReader.outputs:out>
+                    string inputs:wrapS = "periodic"
+                    string inputs:wrapT = "periodic"
+                    color3f outputs:rgb
+                }
+
+                def Shader "AmbientOcclusionAsColor"
+                {
+                    uniform token info:id = "ND_convert_float_color3"
+                    float inputs:in = 1
+                    color3f outputs:out
+                }
+
+                def Shader "AmbientOcclusionBaseColor"
+                {
+                    uniform token info:id = "ND_mix_color3"
+                    color3f inputs:bg.connect = </Scene/Materials/NoFileFallbackMaterial/OpenPBR/base_color.outputs:rgb>
+                    color3f inputs:fg.connect = </Scene/Materials/NoFileFallbackMaterial/OpenPBR/AmbientOcclusionAsColor.outputs:out>
+                    float inputs:mix = 0
+                    color3f outputs:out
+                }
+
+                def Shader "OpenPBR"
+                {
+                    uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                    color3f inputs:base_color.connect = </Scene/Materials/NoFileFallbackMaterial/OpenPBR/AmbientOcclusionBaseColor.outputs:out>
+                    token outputs:out
+                }
+            }
+        }
+    }
+}

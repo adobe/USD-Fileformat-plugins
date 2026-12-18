@@ -19,7 +19,7 @@ governing permissions and limitations under the License.
 namespace adobe::usd::ipc {
 
 /**
- * POSIX implementation of Process: launches the child with fork() + execvp() and reaps it with
+ * POSIX implementation of Process: launches the child with fork() + execve() and reaps it with
  * waitpid(). Internal to the ipc library — construct it through ipc::CreateSubprocess(), which
  * hands back a Process pointer; callers never name this type directly.
  */
@@ -29,8 +29,7 @@ public:
     ProcessPosix() = default;
     ~ProcessPosix() override = default;
 
-    bool Launch(const std::vector<std::string>& commandAndArgs,
-                PosixPreExecHook preExecHook = nullptr) override;
+    bool Launch(const LaunchOptions& options) override;
     bool Wait(int& exitCode) override;
     bool WaitFor(int timeoutMs, int& exitCode) override;
     void Terminate() override;

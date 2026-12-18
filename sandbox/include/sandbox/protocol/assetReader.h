@@ -58,13 +58,18 @@ public:
      *
      * @param processAssetCallback A callback function that will be called for each asset. The
      *                             callback will be called with the path of the asset and the asset
-     *                             itself.
+     *                             itself, and returns false on failure.
+     * @param requiredPath The path of the one asset that is mandatory (the main USD): it is
+     *                     transferred first, and a failure to read or process it fails the whole
+     *                     transfer. Must be non-empty. All other assets are best-effort -- a
+     *                     failure is skipped and does not fail the transfer.
      *
      * @return True if the assets were extracted and processed successfully, false otherwise
      */
     bool ProcessAssetsFromSharedMemory(
-      std::function<void(const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset)>
-        processAssetCallback);
+      std::function<bool(const std::string& path, const std::shared_ptr<PXR_NS::ArAsset>& asset)>
+        processAssetCallback,
+      const std::string& requiredPath);
 
 private:
     // SharedMemory region provided at construction time. Always valid.

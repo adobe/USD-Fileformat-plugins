@@ -240,6 +240,12 @@ _getGlobalPackageCache()
 
 } // end anonymous namespace
 
+void
+initializePackageCache()
+{
+    (void)_getGlobalPackageCache();
+}
+
 std::shared_ptr<SubstanceAir::PackageDesc>
 getSbsarFromPackageCache(const std::string& resolvedPackagePath, size_t* outContentHash)
 {

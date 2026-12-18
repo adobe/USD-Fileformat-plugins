@@ -13,7 +13,7 @@ appropriate textures.
 
 ## Requirements
 - USD v23.08 or further (Note: an issue was found with v24.03)
-- Substance engine v9.4.1 or further
+- Substance engine v9.6.1 or further
 
 # Supported Features
 - Presets
@@ -21,6 +21,14 @@ appropriate textures.
 - Numeric input values
 - Image inputs
 - Numeric output values for use in Adobe Standard Materials.
+
+### Output texture encoding
+Generated material inputs and texture readers use the image output's declared pixel format:
+outputs with `Substance_PF_sRGB` are marked `srgb_texture` (or `sRGB` on USD texture readers),
+and outputs without the flag are marked `raw`. The material property and bit depth do not
+determine encoding. Source image inputs retain their own color-space handling.
+If multiple image outputs share a usage, the last image output in graph order supplies both
+the cached texture and its encoding metadata.
 
 # How to use
 To create a USD scene that uses Substance materials you can to reference a `.sbsar` file as sublayer in a USD file.

@@ -13,15 +13,17 @@ governing permissions and limitations under the License.
 #pragma once
 #include <filesystem>
 #include <ipc/process.h>
+#include <map>
 #include <sandbox/api.h>
 #include <sandbox/platformConfig.h>
 #include <string>
+#include <vector>
 
 namespace adobe::usd::sandbox::hardening {
 
 #if SANDBOX_IS_MACOS
 // Temp directory the macOS sandbox profile grants access to (read + write). Lives in this public
-// header so host-side code (e.g. ScopedPluginPathOverride) can reach it without pulling in the
+// header so host-side code (e.g. BuildLaunchHardening on macOS) can reach it without pulling in the
 // src-level sandboxProfile.h.
 inline std::filesystem::path
 GetTempDirMacOS()
@@ -30,31 +32,30 @@ GetTempDirMacOS()
 }
 #endif // SANDBOX_IS_MACOS
 
-// Inputs to build launch-time hardening. All three fields are consumed only by macOS sandbox
-// profile generation; Linux and Windows ignore the entire struct (their BuildLaunchHardening
-// takes no launch-time inputs).
+// Inputs to build launch-time hardening. resolvedPath/sandboxAccessiblePaths/isExport are
+// consumed only by macOS sandbox profile generation (Linux and Windows ignore them); the
+// proxyPluginPath/unsafePluginRoot fields are consumed on all platforms to build the child's
+// curated environment.
 struct USDSANDBOX_API LaunchHardeningArgs
 {
-    std::string resolvedPath;           // asset path being converted
-    std::string sandboxAccessiblePaths; // colon-separated lib paths (macOS)
+    std::string resolvedPath;           // asset path being converted (macOS profile)
+    std::string sandboxAccessiblePaths; // colon-separated lib paths (macOS profile)
     bool isExport = false;
+    std::string proxyPluginPath;  // this proxy plugin's path (to rewrite PXR_PLUGINPATH_NAME)
+    std::string unsafePluginRoot; // sandboxed plugins root to substitute in
 };
 
 // Data the host needs to be able to launch and sandbox the child process.
 struct USDSANDBOX_API LaunchHardening
 {
-    std::string commandPrefix;                  // macOS: sandbox-exec -p "<profile>"; else ""
-    ipc::Process::PosixPreExecHook preExecHook; // Linux: namespaces hook; else nullptr
+    std::vector<std::string> commandPrefixArgs;     // macOS: {sandbox-exec, -p, <profile>}; else {}
+    ipc::Process::PosixPreExecHook preExecHook;     // Linux: namespaces hook; else nullptr
+    std::map<std::string, std::string> environment; // curated child environment (allow-list)
 };
 
 // HOST: produce the platform-appropriate hardening for launching the child process
 USDSANDBOX_API LaunchHardening
 BuildLaunchHardening(const LaunchHardeningArgs& args);
-
-// HOST: get the platform-appropriate shared-memory name prefix. The host appends a
-// per-process disambiguator
-USDSANDBOX_API std::string
-GetShmNamePrefix();
 
 // For child process: apply in-process restrictions at startup, after plugin registration but
 // before any untrusted parsing.

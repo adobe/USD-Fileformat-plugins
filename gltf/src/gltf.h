@@ -78,6 +78,13 @@ int
 getPrimitiveAttribute(const tinygltf::Primitive& primitive, const std::string& name);
 size_t
 getAccessorElementCount(const tinygltf::Model& model, int accessorIndex);
+// Returns true only if the accessor's declared data range fits within its buffer view (and the
+// buffer view within its buffer). Callers that size an allocation from an accessor's element
+// count must check this first: accessor.count is attacker-controlled, so resizing to a bogus
+// multi-billion count is a memory-exhaustion DoS even though readAccessorData would later refuse
+// to copy the data.
+bool
+accessorDataFitsBufferView(const tinygltf::Model& model, int accessorIndex);
 void
 readAccessorData(const tinygltf::Model& model,
                  int accessorIndex,

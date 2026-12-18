@@ -46,6 +46,21 @@ struct MeshVerificationOptions
 };
 
 /// \ingroup utils_geometry
+/// \brief Check that every entry of \p indices lies in the half-open range [minValue, maxValue).
+/// Returns true if all indices are in range (invalidIndices empty). Out-of-range positions are
+/// collected into \p invalidIndices, and \p foundMinValue / \p foundMaxValue report the observed
+/// extents. If \p indexSumOut is non-null it receives the sum of the indices (valid only when the
+/// indices are non-negative and in range).
+USDFFUTILS_API bool
+checkIndexRange(const PXR_NS::VtIntArray& indices,
+                int minValue,
+                int maxValue, // range is [minValue, maxValue)
+                int& foundMinValue,
+                int& foundMaxValue,
+                std::vector<size_t>& invalidIndices,
+                size_t* indexSumOut = nullptr);
+
+/// \ingroup utils_geometry
 /// \brief Check a mesh for inconsistencies between the topology and the primvars.
 /// Returns true if no errors were detected.
 /// If the issues pointer is valid, the issues are appended to the vector, which can include
@@ -105,7 +120,11 @@ forceVertexInterpolation(Mesh& mesh);
 
 /// \ingroup utils_geometry
 /// \brief Given the topology of a complete mesh and a subset of face indices into that
-// mesh, compute the corresponding face vertex indices
+// mesh, compute the corresponding face vertex indices.
+// Subset face indices that are out of range (negative or >= the mesh's face count) are
+// skipped with a TF_WARN, duplicate indices are deduped, and faces whose face vertex count
+// is negative are skipped, so the output is not guaranteed to be a 1:1 mapping of the input
+// subset and may be shorter. No error is returned in these cases (only a warning is emitted).
 USDFFUTILS_API void
 computeFaceVertexIndicesForSubset(const PXR_NS::VtIntArray& faceVertexCounts,
                                   const PXR_NS::VtIntArray& faceVertexIndices,
@@ -163,7 +182,7 @@ expandIndexedValuesIndirect(const PXR_NS::VtIntArray& vertexIndices,
             int index = vertexIndices[i];
             if (index >= 0 && index < valuesIndicesSize) {
                 index = valuesIndices[index];
-                if (index < 0 && index >= valuesSize) {
+                if (index < 0 || index >= valuesSize) {
                     // set invalid indices to 0
                     index = 0;
                 }

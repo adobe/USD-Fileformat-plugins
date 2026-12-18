@@ -17,13 +17,9 @@ governing permissions and limitations under the License.
 /// These functions are as simple as they can be, and don't share code with the main body of code.
 ///
 
-// test.h and its implementation (test.cpp) are built into the static, test-only
-// fileformatUtilsTest helper library and linked directly into each test executable.
-// Unlike the shared fileformatUtils runtime library, this helper needs no
-// import/export decoration, so USDFFUTILSTEST_API expands to nothing. Keeping it
-// out of the shared library is what prevents GoogleTest's global flag objects from
-// being duplicated across the executable and libfileformatUtils.so (which caused a
-// double free of those objects during static teardown on Linux).
+#include "usdData.h"
+
+// Static test helpers need no import/export decoration.
 #define USDFFUTILSTEST_API
 
 #include <pxr/base/tf/diagnostic.h>
@@ -34,6 +30,10 @@ governing permissions and limitations under the License.
 #include <pxr/usd/usdGeom/xform.h>
 
 #include <gtest/gtest.h>
+
+#include <filesystem>
+#include <functional>
+#include <optional>
 
 #define TEST_TOKENS                                                                                                                                                                                             \
     (invalid)(r)(                                                                                                                                                                                               \
@@ -232,6 +232,42 @@ openAssetStage(const std::string& path);
 
 [[nodiscard]] USDFFUTILSTEST_API PXR_NS::UsdStageRefPtr
 openAssetStage(const std::string& path, const std::string& formatArgs);
+
+/// Texture coordinate a UsdTransform2d node maps \p uv to:
+/// `tc = translation + R(rotation)·S(scale)·uv`, rotating counter-clockwise in degrees.
+[[nodiscard]] USDFFUTILSTEST_API PXR_NS::GfVec2f
+evalUsdTransform2d(const PXR_NS::GfVec2f& uv,
+                   float rotation,
+                   const PXR_NS::GfVec2f& scale,
+                   const PXR_NS::GfVec2f& translation);
+
+/// Evaluates a UsdTransform2d or ND_place2d_vector2 shader prim at \p uv from its authored input
+/// values; unauthored inputs take the node defaults. Returns nothing for any other prim.
+[[nodiscard]] USDFFUTILSTEST_API std::optional<PXR_NS::GfVec2f>
+evalUvTransformShader(const PXR_NS::UsdPrim& shader, const PXR_NS::GfVec2f& uv);
+
+using UvMapping = std::function<PXR_NS::GfVec2f(const PXR_NS::GfVec2f&)>;
+
+/// Checks that two UV mappings agree within \p tolerance on the corners and center of the unit
+/// square and a few interior points.
+[[nodiscard]] USDFFUTILSTEST_API ::testing::AssertionResult
+assertSameUvMapping(const UvMapping& expected, const UvMapping& actual, float tolerance = 1e-5f);
+
+/// Checks that \p root has at least one UsdTransform2d or place2d node below it, and that each
+/// maps texture coordinates like \p expected.
+[[nodiscard]] USDFFUTILSTEST_API ::testing::AssertionResult
+assertUvTransformNodesMatch(const PXR_NS::UsdPrim& root, const UvMapping& expected);
+
+/// The first textured base color input: OpenPBR base_color, or else diffuseColor.
+[[nodiscard]] USDFFUTILSTEST_API const adobe::usd::Input*
+findTexturedBaseColor(const adobe::usd::UsdData& data);
+
+/// Writes a PNG of the given size filled with a single RGBA color.
+USDFFUTILSTEST_API void
+writeSolidPng(const std::filesystem::path& path,
+              int width,
+              int height,
+              const PXR_NS::GfVec4f& color);
 
 template<class T>
 bool

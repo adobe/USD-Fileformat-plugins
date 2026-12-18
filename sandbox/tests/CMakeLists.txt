@@ -4,7 +4,7 @@ FIND_PACKAGE(Threads REQUIRED)
 
 set(TARGET_NAME sandboxUtilsTests)
 
-add_executable(sandboxUtilsTests testPluginPath.cpp main.cpp)
+add_executable(sandboxUtilsTests testPluginPath.cpp testAssetCache.cpp main.cpp)
 
 target_include_directories(sandboxUtilsTests
     PRIVATE
@@ -52,9 +52,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/testHardening.cpp")
     endif()
 
     add_test(NAME hardeningTests COMMAND hardeningTests)
+
 endif()
 
-add_executable(protocolTests testProtocol.cpp)
+add_executable(protocolTests testProtocol.cpp testAssetSerialization.cpp)
 
 target_include_directories(protocolTests
     PRIVATE
@@ -66,6 +67,7 @@ target_link_libraries(protocolTests PRIVATE
     GTest::gtest_main
     sandboxProtocol
     usdSerialization
+    ar
 )
 
 add_test(NAME protocolTests COMMAND protocolTests)
@@ -96,6 +98,7 @@ target_include_directories(utilitiesTests
 target_link_libraries(utilitiesTests PRIVATE
     GTest::gtest_main
     sandboxUtils
+    ar
     sdf
     usd
     tf

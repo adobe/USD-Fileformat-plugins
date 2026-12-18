@@ -57,6 +57,12 @@ public:
                                              FileFormatArguments* args,
                                              VtValue* dependencyContextData) const override;
 
+    bool CanFieldChangeAffectFileFormatArguments(
+      const TfToken& field,
+      const VtValue& oldValue,
+      const VtValue& newValue,
+      const VtValue& dependencyContextData) const override;
+
     bool CanRead(const std::string& file) const override;
 
     bool Read(SdfLayer* layer, const std::string& resolvedPath, bool metadataOnly) const override;

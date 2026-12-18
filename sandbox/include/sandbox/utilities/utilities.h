@@ -76,6 +76,7 @@ toString(const T& value)
  *
  * @return The normalized path
  */
+USDSANDBOX_API
 std::string
 NormalizePath(const std::string& path);
 
@@ -116,12 +117,15 @@ FindAssetPaths(PXR_NS::SdfLayerRefPtr layer);
  * @param createNewAssetName A function that calculates a new asset name based on the old one, and
  *                           returns whether that new name should be set in the USD data
  *
- * bool createNewAssetName(const std::string& authoredPath, std::string& newName):
+ * bool createNewAssetName(const std::string& authoredPath, const std::string& resolvedPath,
+ *                          std::string& newName):
  *   - The first parameter, authoredPath, is the authored path to the referenced asset.
- *   - The second, newName, is a reference to a string that should be updated to the new name for
+ *   - The second, resolvedPath, is the resolved (absolute) path to the referenced asset -- where
+ *     a callback obtains the asset's content, not just its authored name.
+ *   - The third, newName, is a reference to a string that should be updated to the new name for
  *     the asset in the USD data.
  * The function returns a boolean that indicates whether the USD data should be updated with
- * newName, the second parameter (passed by reference).
+ * newName, the third parameter (passed by reference).
  *
  * @return An unordered map of asset paths found on the layer. If the USD data is changed by
  *         createNewAssetName(), the first element of each map entry will be altered accordingly.
@@ -132,7 +136,8 @@ USDSANDBOX_API
 std::unordered_map<std::string, std::string>
 FindAndModifyAssetPaths(
   PXR_NS::SdfLayerRefPtr layerToModify,
-  const std::function<bool(const std::string&, std::string&)>& createNewAssetName);
+  const std::function<bool(const std::string&, const std::string&, std::string&)>&
+    createNewAssetName);
 
 /**
  * For a function overview and descriptions of the first two parameters and return value, see
@@ -140,7 +145,7 @@ FindAndModifyAssetPaths(
  * std::unordered_map<std::string, std::string>
  * FindAndModifyAssetPaths(
  *   PXR_NS::SdfLayerRefPtr layerToModify,
- *   std::function<bool(const std::string&, std::string&)> createNewAssetName
+ *   std::function<bool(const std::string&, const std::string&, std::string&)> createNewAssetName
  * )
  *
  * Normally, layerToModify is used to construct the resolved, absolute paths required to find the
@@ -165,7 +170,8 @@ USDSANDBOX_API
 std::unordered_map<std::string, std::string>
 FindAndModifyAssetPaths(
   PXR_NS::SdfLayerRefPtr layerToModify,
-  const std::function<bool(const std::string&, std::string&)>& createNewAssetName,
+  const std::function<bool(const std::string&, const std::string&, std::string&)>&
+    createNewAssetName,
   const PXR_NS::SdfLayer& layerForResolvingAssets);
 
 /**
@@ -176,12 +182,19 @@ FindAndModifyAssetPaths(
  *               in each pair should be the string as authored in the USD data, whereas the second
  *               should be a normalized absolute path where the asset can be found.
  *
+ * @param precomputedAssets ArAssets whose bytes were produced in an earlier phase (rendered by
+ *                          materializeProceduralImage), keyed by the same authored (InMemory) name
+ *                          used in \p assets, and used directly instead of resolving. Needed for
+ *                          procedural assets, for which the resolver cannot produce bytes.
+ *
  * @return A map of entries, each containing the asset's authored path and the resolved ArAsset
  *         pointer
  */
 USDSANDBOX_API
 std::unordered_map<std::string, std::shared_ptr<PXR_NS::ArAsset>>
-GetArAssets(const std::unordered_map<std::string, std::string>& assets);
+GetArAssets(
+  const std::unordered_map<std::string, std::string>& assets,
+  const std::unordered_map<std::string, std::shared_ptr<PXR_NS::ArAsset>>& precomputedAssets = {});
 
 /**
  * Builds a new PXR_PLUGINPATH_NAME value by replacing the proxy plugin's path entry with the

@@ -21,6 +21,7 @@ governing permissions and limitations under the License.
 #include <fileformatutils/usdData.h>
 
 #include <optional>
+#include <pxr/base/gf/math.h>
 
 using namespace PXR_NS;
 namespace adobe::usd {
@@ -1146,14 +1147,31 @@ exportFbxInput(ExportFbxContext& ctx,
         fbxTexture->SetSwapUV(false);
         fbxTexture->UVSet.Set(FbxString(getSTPrimvarAttrToken(input.uvIndex).GetText()));
 
-        if (input.uvScale != kDefaultUvScale) {
-            fbxTexture->SetScale(input.uvScale[0], input.uvScale[1]);
-        }
-        if (input.uvRotation != kDefaultUvRotation) {
-            fbxTexture->SetRotation(0.0, 0.0, input.uvRotation);
-        }
-        if (input.uvTranslation != kDefaultUvTranslation) {
-            fbxTexture->SetTranslation(input.uvTranslation[0], input.uvTranslation[1]);
+        if (!input.hasDefaultTransform()) {
+            // Inverse of the import's tc = T + S(s')·R(a)·uv (Maya's interpretation; see
+            // fbxImport.cpp). Since (R(r)·S(s))^T = S(s)·R(-r), the nearest R(b)·S(s') to the
+            // transposed UsdTransform2d gives the FBX rotation a = -b and scale s'.
+            const double r = GfDegreesToRadians(input.uvRotation);
+            const double c = std::cos(r);
+            const double s = std::sin(r);
+            const double sx = input.uvScale[0];
+            const double sy = input.uvScale[1];
+            UvTransformDecomposition fbxTransform;
+            if (!decomposeUvTransform(GfMatrix2d(c * sx, s * sx, -s * sy, c * sy), fbxTransform)) {
+                TF_WARN("Not exporting a UV transform that can't be represented as an FBX texture "
+                        "transform on \"%s\"",
+                        image.name.c_str());
+            } else {
+                if (fbxTransform.shearDropped) {
+                    TF_DEBUG_MSG(FILE_FORMAT_FBX,
+                                 "Dropping UV shear %g of texture \"%s\"\n",
+                                 fbxTransform.shear,
+                                 image.name.c_str());
+                }
+                fbxTexture->SetScale(fbxTransform.scale[0], fbxTransform.scale[1]);
+                fbxTexture->SetRotation(0.0, 0.0, -fbxTransform.rotation);
+                fbxTexture->SetTranslation(input.uvTranslation[0], input.uvTranslation[1]);
+            }
         }
 
         property.ConnectSrcObject(fbxTexture);
@@ -1170,14 +1188,14 @@ exportFbxInput(ExportFbxContext& ctx,
     return false;
 }
 
-/** If metallic value is present do the following mapping
- * 1. Decrease the diffuse color based on how smooth and metallic the material is
- * 2. Specular color is also the diffuse color, weighted opposite the diffuse color
- * 3. Set shininess which is calculated from roughness
+/**
+ * FBX's Phong material model predates PBR and has no "metalness" concept, so there is no exact
+ * place to store it. This writes a best-effort approximation: as metalness rises, energy is shifted
+ * from the diffuse (matte) color toward the specular (shiny) color, shininess is derived from
+ * roughness, and the metalness value itself is recorded in the Reflection channel so a reader can
+ * recover it (see the Reflection note below).
  *
- * "input" should be the metallic input
- *
- * Returns whether the material is at least somewhat metallic (if metallic > 0)
+ * "input" is the metalness input. Returns true when the material is at least somewhat metallic.
  */
 bool
 exportMetallicValueInput(ExportFbxContext& ctx,
@@ -1216,6 +1234,15 @@ exportMetallicValueInput(ExportFbxContext& ctx,
         phong->SpecularFactor.Set(specularFactor);
     }
     exportFbxInput(ctx, inputTranslator, input, phong->ReflectionFactor, FbxTexture::eStandard);
+
+    // FBX omits a ReflectionFactor equal to its 1.0 default, so a metalness that serializes to (or
+    // rounds to) exactly 1.0 is dropped and, on re-import, looks like an unauthored dielectric.
+    // Nudge any value within epsilon of 1.0 to just below the default so it is always written.
+    constexpr double METALLIC_REFLECTION_EPSILON = 1e-6;
+    if (metallic >= 1.0 - METALLIC_REFLECTION_EPSILON &&
+        metallic <= 1.0 + METALLIC_REFLECTION_EPSILON) {
+        phong->ReflectionFactor.Set(1.0 - METALLIC_REFLECTION_EPSILON);
+    }
     return metallic > 0;
 }
 

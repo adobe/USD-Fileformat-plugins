@@ -13,11 +13,13 @@ governing permissions and limitations under the License.
 #include "sharedMemoryPosix.h"
 
 #include <pxr/base/tf/diagnostic.h>
+#include <pxr/base/tf/stringUtils.h>
 
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -50,25 +52,31 @@ SharedMemoryPosix::~SharedMemoryPosix()
 bool
 SharedMemoryPosix::Create(const std::string& name, size_t size)
 {
-    if (name == "") {
+    if (name.empty()) {
         TF_WARN("IPC: Cannot create shared memory with empty name.");
         return false;
     }
+    if (_fd != kInvalidFd) {
+        TF_WARN("IPC: Shared memory already created");
+        return false;
+    }
 
-    _name = name;
-    _size = size;
-    _isOwner = true;
-
-    shm_unlink(_name.c_str());
-
-    _fd = shm_open(_name.c_str(), O_CREAT | O_RDWR, 0600);
-    if (_fd == kInvalidFd) {
+    // O_EXCL: never adopt or replace a region another process created. Name and ownership are
+    // recorded only once this succeeds, so a failed create can't unlink someone else's region.
+    const int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd == kInvalidFd) {
         TF_WARN("IPC: Failed to create shared memory '%s': %s", name.c_str(), strerror(errno));
         return false;
     }
 
+    _fd = fd;
+    _name = name;
+    _size = size;
+    _isOwner = true;
+
     if (ftruncate(_fd, _size) == -1) {
         TF_WARN("IPC: Failed to set shared memory size to %zu: %s", _size, strerror(errno));
+        Clean();
         return false;
     }
 
@@ -79,6 +87,7 @@ SharedMemoryPosix::Create(const std::string& name, size_t size)
     if (_buf == MAP_FAILED) {
         TF_WARN("IPC: Failed to map shared memory '%s': %s", name.c_str(), strerror(errno));
         _buf = nullptr;
+        Clean();
         return false;
     }
 
@@ -113,6 +122,23 @@ SharedMemoryPosix::Connect(const std::string& name, size_t size)
     return true;
 }
 
+bool
+SharedMemoryPosix::MakeAnonymous()
+{
+    if (_buf == nullptr) {
+        TF_WARN("IPC: No mapped shared memory to make anonymous");
+        return false;
+    }
+    if (shm_unlink(_name.c_str()) == -1) {
+        TF_WARN("IPC: Failed to remove the name of shared memory '%s': %s",
+                _name.c_str(),
+                strerror(errno));
+        return false;
+    }
+    _isOwner = false; // the name is gone, so Clean() has nothing left to unlink
+    return true;
+}
+
 void
 SharedMemoryPosix::Clean()
 {
@@ -130,6 +156,26 @@ SharedMemoryPosix::Clean()
     _name.clear();
     _isOwner = false;
     _size = 0;
+}
+
+std::string
+MakeSharedMemoryName(const std::string& stem)
+{
+    unsigned char random[6];
+    if (getentropy(random, sizeof(random)) != 0) {
+        TF_WARN("IPC: Failed to generate a random shared memory name: %s", strerror(errno));
+        return std::string();
+    }
+    // "/<stem><pid in hex>_<12 random hex chars>"
+    return TfStringPrintf("/%s%lx_%02x%02x%02x%02x%02x%02x",
+                          stem.c_str(),
+                          static_cast<unsigned long>(getpid()),
+                          random[0],
+                          random[1],
+                          random[2],
+                          random[3],
+                          random[4],
+                          random[5]);
 }
 
 } // namespace adobe::usd::ipc

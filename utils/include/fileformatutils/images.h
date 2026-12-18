@@ -17,6 +17,7 @@ governing permissions and limitations under the License.
 #include <pxr/base/gf/quath.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/vt/array.h>
+#include <pxr/imaging/hio/image.h>
 #include <pxr/pxr.h>
 #include <pxr/usd/usd/common.h>
 #include <pxr/usd/usdGeom/mesh.h>
@@ -98,6 +99,35 @@ USDFFUTILS_API bool
 imageExtractChannel(const Image& in, int channelSrc, float scale, float bias, Image& out);
 
 /// \ingroup utils_materials
+/// \brief How an image extends beyond its edges when resampled, matching texture wrap modes.
+enum class ImageWrap
+{
+    Clamp,  ///< Repeats the edge pixels
+    Repeat, ///< Tiles the image
+    Mirror  ///< Tiles the image, flipping every other tile
+};
+
+/// \ingroup utils_materials
+/// \brief Resamples \p in to \p width x \p height into \p out, keeping the channel count.
+/// The full image extents are mapped onto each other, so pixel centers stay aligned. Each axis is
+/// filtered separately with a tent filter: linear interpolation along an enlarged axis, and a
+/// triangle filter spanning two output pixels along a shrunk axis. So enlarging both axes is
+/// bilinear interpolation, and an axis is never filtered based on the other axis' scale. The
+/// weights are non-negative, so output values always stay within the range of the input values.
+/// Pixels beyond the edges follow \p wrapS horizontally and \p wrapT vertically. All scratch memory
+/// is on the heap and proportional to the image sizes, never to the ratio between them. The work
+/// runs in parallel with USD's work library, within its concurrency limit, and the results don't
+/// depend on the number of threads. Returns false and leaves \p out empty on failure, except when
+/// \p out is \p in, which is rejected without modifying it.
+USDFFUTILS_API bool
+imageResample(const Image& in,
+              int width,
+              int height,
+              Image& out,
+              ImageWrap wrapS = ImageWrap::Clamp,
+              ImageWrap wrapT = ImageWrap::Clamp);
+
+/// \ingroup utils_materials
 /// \brief Writes the ImageAsset object to file. Used for debugging.
 USDFFUTILS_API void
 imageWrite(const ImageAsset& image, const std::string& filename, bool overwrite = false);
@@ -129,6 +159,23 @@ bool USDFFUTILS_API
 isImageFileSupported(const std::string& resolvedAssetPath);
 
 /// \ingroup utils_materials
+/// \brief If the given path points to a procedural image, open it. Otherwise, return null if it
+/// points to an empty asset. Non-procedural non-empty assets may be opened as well.
+///
+/// An ArAsset with 0 bytes may be a procedural image asset or a regular image with missing data.
+/// While calling HioImage::OpenForReading will normally emit an error if called on the latter,
+/// this function is safe to call, and will just return null in that case. Null will also be
+/// returned if the image is not supported or it couldn't be opened for any other reason.
+PXR_NS::HioImageSharedPtr USDFFUTILS_API
+openProceduralImageForReading(const std::string& resolvedAssetPath, bool warnOnFailure = true);
+
+/// \ingroup utils_materials
+/// \brief Get the format that the given image will be transcoded to ("exr" for float formats,
+/// otherwise "png"). Returns an empty string if \p inputImage is null.
+std::string USDFFUTILS_API
+getTranscodedImageExtension(PXR_NS::HioImageSharedPtr inputImage);
+
+/// \ingroup utils_materials
 /// \brief Is the uri a sbsar image
 bool USDFFUTILS_API
 isUriSbsarImage(const std::string& uri);
@@ -139,7 +186,11 @@ std::string USDFFUTILS_API
 getSbsarUsageFromParameters(const std::string& parametersStr);
 
 /// \ingroup utils_materials
-/// \brief Get the sbsar image extension
+/// \brief Get the file extension a transcoded image should use (float formats -> "exr", else
+/// "png")
+///
+/// If the image shared pointer will be used later, it can simply be kept open and used later by
+/// instead calling openProceduralImageForReading() then getTranscodedImageExtension() directly.
 std::string USDFFUTILS_API
 getSbsarImageExtension(const std::string& resolvedAssetPath);
 
@@ -149,10 +200,20 @@ std::string USDFFUTILS_API
 extractFilePathFromAssetPath(const std::string& assetPath);
 
 /// \ingroup utils_materials
-/// \brief Transcodes an image asset to memory
+/// \brief Transcodes an image asset to memory. Returns false if \p inputImage is null.
 bool USDFFUTILS_API
-transcodeImageAssetToMemory(const std::string& resolvedAssetPath,
+transcodeImageAssetToMemory(PXR_NS::HioImageSharedPtr inputImage,
                             const std::string& filename,
                             std::vector<uint8_t>& outputPixelData);
+
+/// \ingroup utils_materials
+/// \brief Materializes a procedural/compute-backed texture to encoded bytes.
+/// Returns false and leaves \p outBytes / \p outExtension untouched for byte-backed assets
+/// (nothing to do) and on render/transcode failure (after a TF_WARN). Returns true with the
+/// encoded image in \p outBytes and its extension ("png" or "exr") in \p outExtension otherwise.
+bool USDFFUTILS_API
+materializeProceduralImage(const std::string& resolvedAssetPath,
+                           std::vector<uint8_t>& outBytes,
+                           std::string& outExtension);
 
 }

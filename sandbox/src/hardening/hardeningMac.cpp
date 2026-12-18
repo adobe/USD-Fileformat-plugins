@@ -16,10 +16,12 @@ governing permissions and limitations under the License.
 
 #include <sandbox/hardening/hardening.h>
 
+#include "hardeningEnv.h"
 #include "sandboxProfile.h"
 
 #include <pxr/base/tf/diagnostic.h>
 
+#include <cstdlib>
 #include <filesystem>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -51,12 +53,22 @@ BuildLaunchHardening(const LaunchHardeningArgs& args)
 
     std::string profile = adobe::usd::sandbox::GenerateSandboxProfile(
       std::filesystem::path(canonicalPath), args.sandboxAccessiblePaths, args.isExport);
-    // Absolute path (not the bare "sandbox-exec") so the launcher can exec it without a PATH
-    // search, for async signal safety: see ProcessPosix::Launch. sandbox-exec ships at /usr/bin
-    // on every macOS.
-    std::string commandPrefix = "/usr/bin/sandbox-exec -p \"" + profile + "\"";
-
-    return { commandPrefix, nullptr };
+    LaunchHardening result;
+    // Pass the profile as its own argv token so an unescaped quote from the asset path stays inside
+    // one argument. Absolute path (not the bare "sandbox-exec") so the launcher can exec it without
+    // a PATH search, for async signal safety: see ProcessPosix::Launch. sandbox-exec ships at
+    // /usr/bin on every macOS.
+    result.commandPrefixArgs = { "/usr/bin/sandbox-exec", "-p", profile };
+    result.preExecHook = nullptr;
+    result.environment = BuildBaseChildEnvironment(args.proxyPluginPath, args.unsafePluginRoot);
+    for (const char* var : { "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH" }) {
+        if (const char* v = std::getenv(var)) {
+            result.environment[var] = v;
+        }
+    }
+    // TMPDIR override: the sandbox profile grants this dir (see GetTempDirMacOS).
+    result.environment["TMPDIR"] = GetTempDirMacOS().string();
+    return result;
 }
 
 // macOS no-op: process restrictions are applied at launch time via sandbox-exec.
@@ -64,13 +76,6 @@ bool
 ApplyProcessRestrictions(bool /*isExport*/)
 {
     return true; // macOS: no-op (hardening applied at launch via sandbox-exec)
-}
-
-// Return the shared-memory name prefix for macOS: a path under /private/tmp.
-std::string
-GetShmNamePrefix()
-{
-    return (GetTempDirMacOS() / "UsdSHM_").string();
 }
 
 } // namespace adobe::usd::sandbox::hardening

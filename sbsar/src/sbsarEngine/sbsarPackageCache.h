@@ -25,6 +25,10 @@ typedef vector<GraphDesc> Graphs;
 
 namespace adobe::usd::sbsar {
 
+//! \brief Initialize the global package cache before render-thread shutdown is registered.
+void
+initializePackageCache();
+
 //! \brief Load and cache SBSAR packages coming from the USD asset system
 //! This function is safe to call from any thread and will load the SBSAR package if it isn't in the
 //! cache yet. The cache size is controled by CacheSize. When the cache is full, the oldest used

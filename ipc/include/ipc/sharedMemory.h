@@ -33,10 +33,12 @@ public:
     virtual ~SharedMemory() = default;
 
     /**
-     * Create a new shared memory region and map it into this process's address space.
+     * Create a new shared memory region and map it into this process's address space. Creation is
+     * exclusive: if a region with this name already exists, it is left untouched and this fails.
      *
      * @param name Platform-specific name for the shared memory region. This should not be empty.
      * @param size Size in bytes of the shared memory region.
+     *
      * @return true if the shared memory was created and mapped successfully.
      */
     virtual bool Create(const std::string& name, size_t size) = 0;
@@ -50,6 +52,21 @@ public:
      * @return true if the connection and mapping were successful.
      */
     virtual bool Connect(const std::string& name, size_t size) = 0;
+
+    /**
+     * Make the region anonymous by removing its name: no new process can connect, and the memory
+     * is freed when the last process using it closes or exits, even if it crashes without calling
+     * Clean(). Processes that already have it mapped, including this one, keep using it. On POSIX
+     * this is what stops a crash from leaking the region until reboot, so call it as soon as every
+     * process that needs the region has connected. Any object with the region mapped can call it.
+     * Unlike Clean(), this does not unmap anything. On Windows this is a no-op: the name stays
+     * while any handle is open, but the mapping is always freed when its last handle closes.
+     * Fails if this object has no mapped region.
+     *
+     * @return true if the name was removed, or there was nothing to do on this platform; false if
+     *         no region is mapped or removal failed.
+     */
+    virtual bool MakeAnonymous() = 0;
 
     /**
      * Read data from the shared memory region into a buffer.
@@ -115,5 +132,22 @@ protected:
 /// Factory function that creates a platform-appropriate SharedMemory implementation.
 IPC_API std::unique_ptr<SharedMemory>
 CreateSharedMemory();
+
+/// macOS's limit on POSIX shared-memory name length (PSHMNAMLEN in <sys/posix_shm.h>), including
+/// the leading '/'.
+inline constexpr size_t kMaxPosixSharedMemoryNameLength = 31;
+
+/**
+ * Build a shared-memory name that is unique across processes and hard to predict, in this
+ * platform's namespace: "/<stem><pid in hex>_<12 random hex chars>" on POSIX, and
+ * "Local\<stem><pid in hex>_<12 random hex chars>" (current session) on Windows.
+ *
+ * @param stem Fixed start of the name, e.g. "UsdSHM_". At most 9 characters, so POSIX names fit
+ *             in kMaxPosixSharedMemoryNameLength.
+ *
+ * @return The name, or an empty string if no secure random bytes were available.
+ */
+IPC_API std::string
+MakeSharedMemoryName(const std::string& stem);
 
 } // namespace adobe::usd::ipc

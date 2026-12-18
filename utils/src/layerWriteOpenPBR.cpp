@@ -58,15 +58,16 @@ _createMaterialXUvTransform(SdfAbstractData* sdfData,
     scale[0] = scale[0] != 0.0f ? 1.0f / scale[0] : 0.0f;
     scale[1] = scale[1] != 0.0f ? 1.0f / scale[1] : 0.0f;
 
-    // Create UV transform by applying scale, rotation and transform, in that order
-    // This matches what the UsdTransform2d node does
+    // UsdTransform2d maps tc = t + R(r)·S(s)·uv with a counter-clockwise rotation, while place2d
+    // maps tc = rotate2d(uv / scale, rotate) - offset and rotate2d turns clockwise. So the
+    // equivalent place2d node negates the rotation and the offset.
     return createShader(
       sdfData,
       parentPath,
       TfToken(name + "_uv_transform"),
       MtlXTokens->ND_place2d_vector2,
       "out",
-      { { "scale", scale }, { "rotate", input.uvRotation }, { "offset", input.uvTranslation } },
+      { { "scale", scale }, { "rotate", -input.uvRotation }, { "offset", -input.uvTranslation } },
       { { "texcoord", uvReaderResultPath } });
 }
 
@@ -139,12 +140,12 @@ createMaterialXTextureReader(SdfAbstractData* sdfData,
         return SdfPath();
     }
 
-    // In MaterialX, each input attribute on a node can have an associated color space. We
-    // explicitly mark the "file" input with a color space if we know that we got a sRGB
-    // texture. Note, this will become the "colorSpace" metadata on the input attribute.
+    // Explicit raw metadata prevents a linear image from inheriting an sRGB interpretation.
     InputColorSpaces inputColorSpaces;
     if (input.colorspace == AdobeTokens->sRGB) {
         inputColorSpaces["file"] = MtlXTokens->srgb_texture;
+    } else if (input.colorspace == AdobeTokens->raw) {
+        inputColorSpaces["file"] = AdobeTokens->raw;
     }
 
     // The inputs on the node are called wrapS and wrapT, but are using string values like the

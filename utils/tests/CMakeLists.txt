@@ -14,6 +14,7 @@ target_link_libraries(utilsTests
                         GTest::gtest
                         GTest::gtest_main
                         fileformatUtilsTest
+                        gtestCommon
 )
 
 add_test(NAME utilsTests

@@ -11,7 +11,7 @@ governing permissions and limitations under the License.
 */
 
 #include <sbsarDebug.h>
-#include <sbsarEngine/sbsarInputImageCache.h>
+#include <sbsarEngine/engineBackend.h>
 #include <sbsarEngine/sbsarRender.h>
 
 #include <pxr/base/gf/vec2f.h>
@@ -191,12 +191,13 @@ applyParameterValue(InputInstanceBase* i, SubstanceIOType type, const JsValue& v
             if (hash == 0) {
                 img->reset();
             } else {
-                InputImage::SPtr image = getImageFromInputImageCache(hash);
+                InputImage::SPtr image = getEngineBackend().resolveInputImage(hash);
                 if (image == nullptr) {
                     TF_WARN("SbsarRender: Image not found in cache");
-                    img->reset();
-                } else
+                    return false;
+                } else {
                     img->setImage(image);
+                }
             }
             break;
         }
@@ -207,8 +208,6 @@ applyParameterValue(InputInstanceBase* i, SubstanceIOType type, const JsValue& v
     return true;
 }
 
-//! With OpenGL version of the substance engine, the 8 bit output textures are in BGRA
-//! and that is not supported by Hydra. So we swap Red and Blue channel of the ouput.
 void
 patchOutputFormat(const Renderer& renderer, OutputInstance& oi)
 {
@@ -216,10 +215,18 @@ patchOutputFormat(const Renderer& renderer, OutputInstance& oi)
     auto rawPrecision = oi.mDesc.mFormat & Substance_PF_MASK_RAWPrecision;
     bool isOglEngine = plaform == Substance_EngineID_ogl3 || plaform == Substance_EngineID_ogl3m1;
     bool is8Bit = rawPrecision == Substance_PF_8I;
+    OutputFormat outputFormat;
+    bool overrideFormat = false;
+
     if (isOglEngine && is8Bit) {
-        OutputFormat outputFormat;
+        // With OpenGL version of the substance engine, the 8 bit output textures are in BGRA
+        // and that is not supported by Hydra. So we swap Red and Blue channel of the ouput.
         outputFormat.perComponent[0].shuffleIndex = 2; // Fill R channel with B value
         outputFormat.perComponent[2].shuffleIndex = 0; // Fill B channel with R value
+        overrideFormat = true;
+    }
+
+    if (overrideFormat) {
         oi.overrideFormat(outputFormat);
     }
 }
@@ -239,6 +246,9 @@ applyPathParameters(const GraphDesc& graph, GraphInstance& instance, const JsVal
             bool applyRes = applyParameterValue(instance.findInput(i->mUid), i->mType, a->second);
             if (!applyRes) {
                 TF_WARN("SbsarRender: Failed to apply value for %s", i->mIdentifier.c_str());
+                if (i->mType == Substance_IOType_Image) {
+                    return false;
+                }
             }
         }
     }
@@ -263,27 +273,30 @@ VtValue
 convertToVtValue(const RenderResultNumericalBase& res)
 {
     if (res.isNumerical()) {
+        // static_cast (not dynamic_cast): the switch on mType guarantees the concrete type, and
+        // dynamic_cast fails across dylibs when the statically-linked framework's typeinfos
+        // become hidden-local in each dylib.
         switch (res.mType) {
             case Substance_IOType_Float: {
-                const RenderResultFloat* num = dynamic_cast<const RenderResultFloat*>(&res);
+                const RenderResultFloat* num = static_cast<const RenderResultFloat*>(&res);
                 return VtValue(num->mValue);
             }
             case Substance_IOType_Float2: {
-                const RenderResultFloat2* num = dynamic_cast<const RenderResultFloat2*>(&res);
+                const RenderResultFloat2* num = static_cast<const RenderResultFloat2*>(&res);
                 return VtValue(PXR_NS::GfVec2f(num->mValue.x, num->mValue.y));
             }
             case Substance_IOType_Float3: {
-                const RenderResultFloat3* num = dynamic_cast<const RenderResultFloat3*>(&res);
+                const RenderResultFloat3* num = static_cast<const RenderResultFloat3*>(&res);
                 return VtValue(PXR_NS::GfVec3f(num->mValue.x, num->mValue.y, num->mValue.z));
             }
             case Substance_IOType_Float4: {
-                const RenderResultFloat4* num = dynamic_cast<const RenderResultFloat4*>(&res);
+                const RenderResultFloat4* num = static_cast<const RenderResultFloat4*>(&res);
                 return VtValue(
                   PXR_NS::GfVec4f(num->mValue.x, num->mValue.y, num->mValue.z, num->mValue.w));
             }
             // XXX asm doesn't have integer value, so if an int is found it's necessarily a bool
             case Substance_IOType_Integer: {
-                const RenderResultInt* num = dynamic_cast<const RenderResultInt*>(&res);
+                const RenderResultInt* num = static_cast<const RenderResultInt*>(&res);
                 if (num->mValue == 0) {
                     return VtValue(false);
                 } else {
@@ -291,15 +304,15 @@ convertToVtValue(const RenderResultNumericalBase& res)
                 }
             }
             case Substance_IOType_Integer2: {
-                const RenderResultInt2* num = dynamic_cast<const RenderResultInt2*>(&res);
+                const RenderResultInt2* num = static_cast<const RenderResultInt2*>(&res);
                 return VtValue(PXR_NS::GfVec2i(num->mValue.x, num->mValue.y));
             }
             case Substance_IOType_Integer3: {
-                const RenderResultInt3* num = dynamic_cast<const RenderResultInt3*>(&res);
+                const RenderResultInt3* num = static_cast<const RenderResultInt3*>(&res);
                 return VtValue(PXR_NS::GfVec3i(num->mValue.x, num->mValue.y, num->mValue.z));
             }
             case Substance_IOType_Integer4: {
-                const RenderResultInt4* num = dynamic_cast<const RenderResultInt4*>(&res);
+                const RenderResultInt4* num = static_cast<const RenderResultInt4*>(&res);
                 return VtValue(
                   PXR_NS::GfVec4i(num->mValue.x, num->mValue.y, num->mValue.z, num->mValue.w));
             }
@@ -312,7 +325,7 @@ convertToVtValue(const RenderResultNumericalBase& res)
     return VtValue();
 }
 
-void
+bool
 prepareGraph(Renderer& renderer,
              GraphInstanceData& instanceData,
              const ParsePathResult& sbsarParameters)
@@ -325,7 +338,7 @@ prepareGraph(Renderer& renderer,
         patchOutputFormat(renderer, *oi);
     }
 
-    applyPathParameters(instance.mDesc, instance, sbsarParameters.parameters);
+    return applyPathParameters(instance.mDesc, instance, sbsarParameters.parameters);
 }
 
 void

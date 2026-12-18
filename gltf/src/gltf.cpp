@@ -11,8 +11,12 @@ governing permissions and limitations under the License.
 */
 #include "gltf.h"
 #include "debugCodes.h"
+#include <algorithm>
+#include <cctype>
+#include <exception>
 #include <fileformatutils/common.h>
 #include <fileformatutils/neuralAssetsHelper.h>
+#include <fileformatutils/pathUtils.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -77,6 +81,39 @@ CustomLoadImageData(tinygltf::Image* image,
                     int size,
                     void* userData)
 {
+    // For a bufferView-backed image, tinygltf passes bytes = &buffer.data[bufferView.byteOffset]
+    // and size = bufferView.byteLength. It validates the bufferView and buffer indices but does
+    // NOT check that [byteOffset, byteOffset + byteLength) stays within the buffer, so a crafted
+    // bufferView (offset/length past the buffer) makes the memcpy below read out of bounds.
+    // Validate the range against the actual buffer size (reached via the model passed as userData)
+    // and reject the image cleanly if it is out of range. Images loaded from a URI / data-URI have
+    // bufferView == -1 and their bytes come from a tinygltf-managed buffer, so they skip this.
+    if (size < 0) {
+        if (error) {
+            *error = "Image data size is negative";
+        }
+        return false;
+    }
+    const tinygltf::Model* model = static_cast<const tinygltf::Model*>(userData);
+    if (model != nullptr && image->bufferView >= 0 &&
+        static_cast<size_t>(image->bufferView) < model->bufferViews.size()) {
+        const tinygltf::BufferView& bufferView = model->bufferViews[image->bufferView];
+        if (bufferView.buffer < 0 ||
+            static_cast<size_t>(bufferView.buffer) >= model->buffers.size()) {
+            if (error) {
+                *error = "Image bufferView references an invalid buffer";
+            }
+            return false;
+        }
+        const size_t bufferSize = model->buffers[bufferView.buffer].data.size();
+        if (bufferView.byteOffset > bufferSize ||
+            static_cast<size_t>(size) > bufferSize - bufferView.byteOffset) {
+            if (error) {
+                *error = "Image bufferView range is out of bounds for its buffer";
+            }
+            return false;
+        }
+    }
     image->as_is = true;
     image->image.resize(static_cast<size_t>(size));
     memcpy(image->image.data(), bytes, size);
@@ -128,6 +165,18 @@ CustomWriteImageData(const std::string* basepathString,
 bool
 preValidateGLB(const unsigned char* buffer, size_t bufferSize)
 {
+    // A valid GLB begins with a 12-byte header (magic, version, total length) followed by
+    // an 8-byte JSON chunk header (length, type). Reject anything smaller before touching
+    // the header, otherwise reading header[0] (bytes 0-3) and header[3] (bytes 12-15) on a
+    // tiny or truncated buffer over-reads past the end of the allocation.
+    constexpr size_t minGlbHeaderSize = 20;
+    if (bufferSize < minGlbHeaderSize) {
+        TF_WARN("Binary file too small to be a valid GLB (%zu bytes, need at least %zu)",
+                bufferSize,
+                minGlbHeaderSize);
+        return false;
+    }
+
     // GLB validation: check buffer size mismatch
     const uint32_t* header = reinterpret_cast<const uint32_t*>(buffer);
 
@@ -141,6 +190,22 @@ preValidateGLB(const unsigned char* buffer, size_t bufferSize)
     // Get JSON chunk length and position
     uint32_t jsonChunkLength = header[3];
     size_t jsonStart = 20;
+
+    // The JSON chunk must lie entirely within the buffer. Bound jsonChunkLength explicitly
+    // before it is used as a length (the std::string construction below) or added to
+    // jsonStart. Relying on the later "binChunkStart + 8 <= bufferSize" test alone is
+    // silently 64-bit-only: on a 32-bit size_t, jsonStart + jsonChunkLength wraps, so a huge
+    // jsonChunkLength can pass that guard and over-read buffer+20 for jsonChunkLength bytes.
+    // bufferSize >= minGlbHeaderSize (20 == jsonStart) is guaranteed above, so the
+    // subtraction cannot underflow.
+    if (jsonChunkLength > bufferSize - jsonStart) {
+        TF_WARN("GLB JSON chunk length (%u) exceeds buffer (%zu bytes available after the "
+                "20-byte header) - file may be truncated or malicious",
+                jsonChunkLength,
+                bufferSize - jsonStart);
+        return false;
+    }
+
     size_t binChunkStart = jsonStart + jsonChunkLength;
 
     // If there's a binary chunk, check buffer size match
@@ -156,7 +221,42 @@ preValidateGLB(const unsigned char* buffer, size_t bufferSize)
             if (pos != std::string::npos) {
                 pos = jsonStr.find(":", pos);
                 if (pos != std::string::npos) {
-                    uint32_t declaredBufSize = std::stoul(jsonStr.substr(pos + 1));
+                    // byteLength comes from attacker-controlled JSON text; std::stoul throws
+                    // std::invalid_argument / std::out_of_range on non-numeric or oversized
+                    // input, and this validation runs before any exception handler, so guard
+                    // it and fail cleanly rather than letting it escape and call terminate.
+                    // std::stoul returns unsigned long (64-bit on LP64), so a value in
+                    // (UINT32_MAX, ULONG_MAX] does NOT throw out_of_range - it would silently
+                    // truncate under static_cast<uint32_t> and could be forged to match
+                    // actualBinSize, slipping a bogus buffer past the sizeDiff check below.
+                    // Reject anything beyond uint32_t range explicitly before the cast.
+                    uint32_t declaredBufSize = 0;
+                    try {
+                        // std::stoul silently accepts a leading sign: strtoul parses a
+                        // negative like "-18446744073709551612" as an unsigned wraparound
+                        // rather than throwing, so a bogus byteLength could slip past the
+                        // range/size checks below. Reject anything whose first non-space
+                        // character is not an ASCII digit before parsing.
+                        std::string byteLengthStr = jsonStr.substr(pos + 1);
+                        size_t firstNonSpace = byteLengthStr.find_first_not_of(" \t\r\n");
+                        if (firstNonSpace == std::string::npos ||
+                            !std::isdigit(
+                              static_cast<unsigned char>(byteLengthStr[firstNonSpace]))) {
+                            TF_WARN("GLB buffer byteLength must be a non-negative integer");
+                            return false;
+                        }
+                        unsigned long parsedBufSize = std::stoul(byteLengthStr);
+                        if (parsedBufSize > std::numeric_limits<uint32_t>::max()) {
+                            TF_WARN("GLB buffer byteLength (%lu) exceeds the uint32_t GLB chunk "
+                                    "size limit - file may be malicious",
+                                    parsedBufSize);
+                            return false;
+                        }
+                        declaredBufSize = static_cast<uint32_t>(parsedBufSize);
+                    } catch (const std::exception& e) {
+                        TF_WARN("Failed to parse buffer byteLength from GLB JSON: %s", e.what());
+                        return false;
+                    }
 
                     // GLB chunks are padded to 4-byte boundaries
                     // https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#glb-stored-buffer
@@ -179,6 +279,68 @@ preValidateGLB(const unsigned char* buffer, size_t bufferSize)
     return true;
 }
 
+namespace {
+
+// Upper bound on the size of any single external buffer/image file tinygltf will read.
+// Replaces the upstream default of 2 GB.
+constexpr size_t MAX_EXTERNAL_FILE_SIZE = static_cast<size_t>(512) * 1024 * 1024;
+
+// Reject external-resource URIs that could reach files outside the asset's base directory.
+//
+// Known limitations (threat-model boundaries, accepted by design):
+//   (a) This is a purely lexical string check on the declared URI. It does NOT resolve
+//       symlinks: a file that lives inside baseDir but is itself a symlink pointing outside it
+//       will still be read. Containing symlinks within baseDir is left to the surrounding
+//       sandbox / asset resolver, not to this check.
+//   (b) When baseDir is empty (glTF embedded in a usdz package, or ReadFromString) there is no
+//       trusted directory to resolve a relative external file against, so EVERY external
+//       resource is rejected — not just the unsafe ones. This is an intentional narrowing: only
+//       self-contained (data:-embedded) assets are supported on those paths.
+bool
+isUnsafeExternalUri(const std::string& uri, const std::string& baseDir)
+{
+    if (uri.empty()) {
+        return true;
+    }
+    // See limitation (b) above: with no base directory there is no safe location to resolve an
+    // external file against, so reject every external resource.
+    if (baseDir.empty()) {
+        return true;
+    }
+    return hasControlCharacters(uri) || hasRemoteScheme(uri) || isAbsolutePathFromAnyOS(uri) ||
+           hasParentTraversal(uri);
+}
+
+struct GltfUriValidationData
+{
+    std::string baseDir;
+};
+
+// tinygltf URICallbacks::decode override. Invoked for every external (non-data:) buffer and
+// image URI before tinygltf resolves it from disk. Percent-decodes first so encoded traversal
+// (e.g. %2e%2e) cannot bypass the checks, then rejects unsafe URIs. Returning false makes
+// tinygltf skip the image (non-fatal) or fail the buffer load, rather than reading the file.
+bool
+validatingUriDecode(const std::string& in_uri, std::string* out_uri, void* userData)
+{
+    const auto* validation = static_cast<const GltfUriValidationData*>(userData);
+
+    std::string decoded;
+    if (!tinygltf::URIDecode(in_uri, &decoded, nullptr)) {
+        decoded = in_uri;
+    }
+
+    if (isUnsafeExternalUri(decoded, validation->baseDir)) {
+        TF_WARN("Rejected unsafe external resource URI in glTF import");
+        return false;
+    }
+
+    *out_uri = decoded;
+    return true;
+}
+
+} // anonymous namespace
+
 bool
 readGltfFromMemory(tinygltf::Model& gltf,
                    const std::string& baseDir,
@@ -193,7 +355,21 @@ readGltfFromMemory(tinygltf::Model& gltf,
     }
 
     tinygltf::TinyGLTF loader;
-    loader.SetImageLoader(CustomLoadImageData, nullptr);
+    // Pass the model as user data so CustomLoadImageData can bounds-check a bufferView-backed
+    // image's byte range against the actual buffer size before copying.
+    loader.SetImageLoader(CustomLoadImageData, &gltf);
+
+    // Validate every external-resource URI before tinygltf reads it from disk, guarding against
+    // path traversal, absolute/UNC paths and remote schemes (arbitrary file read + exfiltration).
+    GltfUriValidationData uriValidationData{ baseDir };
+    tinygltf::URICallbacks uriCallbacks;
+    uriCallbacks.encode = nullptr;
+    uriCallbacks.decode = validatingUriDecode;
+    uriCallbacks.user_data = &uriValidationData;
+    loader.SetURICallbacks(uriCallbacks);
+
+    // Bound the size of any external file tinygltf will read (upstream default is 2 GB).
+    loader.SetMaxExternalFileSize(MAX_EXTERNAL_FILE_SIZE);
 
     std::string err, warn;
     bool result = false;
@@ -517,7 +693,84 @@ getAccessorElementCount(const tinygltf::Model& model, int accessorIndex)
     if (accessorIndex < 0 || static_cast<size_t>(accessorIndex) >= model.accessors.size()) {
         return 0;
     }
-    return model.accessors[accessorIndex].count;
+    const tinygltf::Accessor& accessor = model.accessors[accessorIndex];
+
+    // accessor.count is attacker-controlled and callers use it to size arrays before any data is
+    // read, so it must be bounded. There are two distinct cases:
+    if (accessor.bufferView >= 0) {
+        // Buffer-view-backed data: if the accessor does not fit its buffer view, treat it as empty
+        // so no caller allocates from a bogus multi-billion count (a memory-exhaustion DoS) for
+        // data that cannot be read. Valid accessors fit and return their true count.
+        if (!accessorDataFitsBufferView(model, accessorIndex)) {
+            return 0;
+        }
+        return accessor.count;
+    }
+
+    // No buffer view: the data would come from a decoder (KHR_draco_mesh_compression) or a sparse
+    // substitution, neither materialized in a readable buffer view here. When Draco decoding is
+    // enabled and succeeds, tinygltf writes the decoded data into a real buffer view and reassigns
+    // accessor.bufferView, so decoded geometry takes the branch above. Reaching this point means
+    // the data cannot be read in this build: Draco decoding is disabled or failed, or the accessor
+    // uses sparse substitution (unsupported here). The readAccessor* helpers write nothing for an
+    // accessor with no buffer view, so honoring a non-zero count here would only allocate a
+    // zero-filled placeholder (fabricated geometry, not real data) from an attacker-controlled
+    // count that nothing bounds. Contribute no elements: this bounds the allocation at its root
+    // and drops geometry we cannot decode rather than inventing it.
+    return 0;
+}
+
+bool
+accessorDataFitsBufferView(const tinygltf::Model& model, int accessorIndex)
+{
+    if (accessorIndex < 0 || static_cast<size_t>(accessorIndex) >= model.accessors.size()) {
+        return false;
+    }
+    const tinygltf::Accessor& accessor = model.accessors[accessorIndex];
+    if (accessor.bufferView < 0 ||
+        static_cast<size_t>(accessor.bufferView) >= model.bufferViews.size()) {
+        return false;
+    }
+    const tinygltf::BufferView& bufferView = model.bufferViews[accessor.bufferView];
+    if (bufferView.buffer < 0 || static_cast<size_t>(bufferView.buffer) >= model.buffers.size()) {
+        return false;
+    }
+    const tinygltf::Buffer& buffer = model.buffers[bufferView.buffer];
+
+    // Overflow-safe: byteOffset < buffer size is verified first, so (buffer size - byteOffset)
+    // cannot underflow, and we avoid the wrapping (byteOffset + byteLength) addition of two
+    // attacker-controlled size values.
+    if (bufferView.byteOffset >= buffer.data.size() ||
+        bufferView.byteLength > buffer.data.size() - bufferView.byteOffset) {
+        return false;
+    }
+
+    const size_t componentSize = tinygltf::GetComponentSizeInBytes(accessor.componentType);
+    const size_t componentCount = tinygltf::GetNumComponentsInType(accessor.type);
+    const size_t elementSize = componentSize * componentCount;
+    if (elementSize == 0) {
+        return false;
+    }
+    // ByteStride returns <= 0 for a degenerate/invalid stride; reject rather than leave the
+    // count check below (which divides by the stride) unable to bound an attacker-inflated count.
+    const int byteStride = accessor.ByteStride(bufferView);
+    if (byteStride <= 0) {
+        return false;
+    }
+    const size_t elementStride = static_cast<size_t>(byteStride);
+    // accessor.count is attacker-controlled; compare in division form so count * stride cannot
+    // wrap size_t and falsely pass.
+    if (accessor.count > bufferView.byteLength / elementStride) {
+        return false;
+    }
+    const size_t accessorTotalSize =
+      (elementStride == elementSize)
+        ? accessor.count * elementSize
+        : (accessor.count > 0 ? (accessor.count - 1) * elementStride + elementSize : 0);
+    // Overflow-safe: check the accessor's start offset against the view first, then compare its
+    // size against the remaining space instead of adding two attacker-controlled size values.
+    return accessor.byteOffset <= bufferView.byteLength &&
+           accessorTotalSize <= bufferView.byteLength - accessor.byteOffset;
 }
 
 void
@@ -535,6 +788,18 @@ readAccessorData(const tinygltf::Model& model, int accessorIndex, uint8_t* dst, 
         return;
     }
     const tinygltf::Accessor& accessor = model.accessors[accessorIndex];
+
+    // Overflow-safe bounds validation for buffer-view-backed accessors: reject any accessor whose
+    // declared range does not fit its buffer view before computing pointers or copying.
+    // accessorDataFitsBufferView performs the checks in subtraction form, so attacker-supplied
+    // sizes cannot wrap size_t and admit a range that actually over-reads the buffer. Accessors
+    // with no buffer view (decoder-supplied, e.g. Draco, or sparse) are handled by the
+    // bufferView < 0 check below, which reads nothing.
+    if (accessor.bufferView >= 0 && !accessorDataFitsBufferView(model, accessorIndex)) {
+        TF_WARN("Accessor %d does not fit its buffer view; skipping to prevent buffer over-read.",
+                accessorIndex);
+        return;
+    }
 
     if (accessor.bufferView < 0 ||
         static_cast<size_t>(accessor.bufferView) >= model.bufferViews.size()) {
@@ -554,41 +819,6 @@ readAccessorData(const tinygltf::Model& model, int accessorIndex, uint8_t* dst, 
     size_t componentCount = tinygltf::GetNumComponentsInType(accessor.type);
     size_t elementSize = componentSize * componentCount;
     size_t elementStride = accessor.ByteStride(bufferView);
-
-    // Validate buffer view bounds to prevent buffer over-read attacks
-    if (bufferView.byteOffset >= buffer.data.size()) {
-        TF_WARN("Buffer view %d has byteOffset %zu exceeding or equal to buffer size %zu",
-                accessor.bufferView,
-                bufferView.byteOffset,
-                buffer.data.size());
-        return;
-    }
-    if (bufferView.byteOffset + bufferView.byteLength > buffer.data.size()) {
-        TF_WARN(
-          "Buffer view %d extends beyond buffer bounds (offset %zu + length %zu > buffer size %zu)",
-          accessor.bufferView,
-          bufferView.byteOffset,
-          bufferView.byteLength,
-          buffer.data.size());
-        return;
-    }
-
-    // Validate accessor count to prevent buffer over-read attacks
-    size_t accessorStartOffset = accessor.byteOffset;
-    size_t accessorTotalSize =
-      (elementStride == elementSize)
-        ? accessor.count * elementSize
-        : (accessor.count > 0 ? (accessor.count - 1) * elementStride + elementSize : 0);
-
-    if (accessorStartOffset + accessorTotalSize > bufferView.byteLength) {
-        TF_WARN("Accessor %d data extends beyond buffer view bounds (accessor offset %zu + size "
-                "%zu > view length %zu)",
-                accessorIndex,
-                accessorStartOffset,
-                accessorTotalSize,
-                bufferView.byteLength);
-        return;
-    }
 
     // Validate destination capacity to prevent buffer overflow attacks. The destination is sized
     // by the caller from the GLTF semantic, but the number of bytes written is driven by the
@@ -661,6 +891,18 @@ readAccessorDataToFloat(const tinygltf::Model& model,
     }
     const tinygltf::Accessor& accessor = model.accessors[accessorIndex];
 
+    // Overflow-safe bounds validation for buffer-view-backed accessors: reject any accessor whose
+    // declared range does not fit its buffer view before computing pointers or copying.
+    // accessorDataFitsBufferView performs the checks in subtraction form, so attacker-supplied
+    // sizes cannot wrap size_t and admit a range that actually over-reads the buffer. Accessors
+    // with no buffer view (decoder-supplied, e.g. Draco, or sparse) are handled by the
+    // bufferView < 0 check below, which reads nothing.
+    if (accessor.bufferView >= 0 && !accessorDataFitsBufferView(model, accessorIndex)) {
+        TF_WARN("Accessor %d does not fit its buffer view; skipping to prevent buffer over-read.",
+                accessorIndex);
+        return;
+    }
+
     if (accessor.bufferView < 0 ||
         static_cast<size_t>(accessor.bufferView) >= model.bufferViews.size()) {
         TF_WARN("Accessor %d has invalid buffer view index %d", accessorIndex, accessor.bufferView);
@@ -680,41 +922,6 @@ readAccessorDataToFloat(const tinygltf::Model& model,
     size_t elementSize = componentSize * componentCount;
     size_t elementStride = accessor.ByteStride(bufferView);
     bool normalized = accessor.normalized;
-
-    // Validate buffer view bounds to prevent buffer over-read attacks
-    if (bufferView.byteOffset >= buffer.data.size()) {
-        TF_WARN("Buffer view %d has byteOffset %zu exceeding or equal to buffer size %zu",
-                accessor.bufferView,
-                bufferView.byteOffset,
-                buffer.data.size());
-        return;
-    }
-    if (bufferView.byteOffset + bufferView.byteLength > buffer.data.size()) {
-        TF_WARN(
-          "Buffer view %d extends beyond buffer bounds (offset %zu + length %zu > buffer size %zu)",
-          accessor.bufferView,
-          bufferView.byteOffset,
-          bufferView.byteLength,
-          buffer.data.size());
-        return;
-    }
-
-    // Validate accessor count to prevent buffer over-read attacks
-    size_t accessorStartOffset = accessor.byteOffset;
-    size_t accessorTotalSize =
-      (elementStride == elementSize)
-        ? accessor.count * elementSize
-        : (accessor.count > 0 ? (accessor.count - 1) * elementStride + elementSize : 0);
-
-    if (accessorStartOffset + accessorTotalSize > bufferView.byteLength) {
-        TF_WARN("Accessor %d data extends beyond buffer view bounds (accessor offset %zu + size "
-                "%zu > view length %zu)",
-                accessorIndex,
-                accessorStartOffset,
-                accessorTotalSize,
-                bufferView.byteLength);
-        return;
-    }
 
     // Validate destination capacity to prevent buffer overflow attacks. The destination is sized
     // by the caller from the GLTF semantic, but the number of floats written is driven by the

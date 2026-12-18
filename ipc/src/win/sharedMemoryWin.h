@@ -31,6 +31,7 @@ public:
 
     bool Create(const std::string& name, size_t size) override;
     bool Connect(const std::string& name, size_t size) override;
+    bool MakeAnonymous() override;
     void Clean() override;
 
 private:

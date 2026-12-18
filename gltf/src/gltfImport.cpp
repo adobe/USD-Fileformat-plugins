@@ -499,8 +499,10 @@ handleSurfaceGltfSurfaceTintingForOpenPBR(ImportGltfContext& ctx,
                        GfVec3f(1.0f, 1.0f, 1.0f)))) {
             // Otherwise, we have volumetric attenuation so we need to use the coat layer to
             // preserve the base color tinting of glTF.
+            const bool generatedCoat = material.coat_weight.isEmpty();
             copyBaseSurfaceToCoat(
               ctx, material, material.transmission_weight, material.base_color, false);
+            material.clearcoatModelsTransmissionTint = generatedCoat;
         }
     }
 }
@@ -701,12 +703,7 @@ bool
 importTextureTransform(const tinygltf::ExtensionMap& extensions, Input& input)
 {
     auto posIt = extensions.find("KHR_texture_transform");
-
-    // If the "KHR_texture_transform" is not supported, we use default values.
-    // Note: We no longer apply V-coordinate flipping here since UV coordinates
-    // are now flipped during mesh import for consistency with tangent computation.
     if (posIt == extensions.end()) {
-        // No texture transform, use identity values
         return true;
     }
 
@@ -715,40 +712,37 @@ importTextureTransform(const tinygltf::ExtensionMap& extensions, Input& input)
     const tinygltf::Value& scale = value.Get("scale");
     const tinygltf::Value& offset = value.Get("offset");
 
-    // The rotation value in glTF is in radians, but USD expects degrees.
+    double theta = 0.0;
     if (rotation.IsNumber()) {
-        float rotationValue = rotation.GetNumberAsDouble() * rad2deg;
-        if (rotationValue != 0.0f) {
-            input.uvRotation = rotationValue;
-        }
+        theta = rotation.GetNumberAsDouble();
     }
-
-    // Process scale values - no longer need to flip Y since UV coordinates
-    // are flipped during mesh import
-    float sx = 1.0f;
-    float sy = 1.0f;
+    double sx = 1.0;
+    double sy = 1.0;
     if (scale.IsArray() && scale.ArrayLen() == 2) {
-        const tinygltf::Value& v0 = scale.Get(0);
-        const tinygltf::Value& v1 = scale.Get(1);
-        sx = v0.GetNumberAsDouble();
-        sy = v1.GetNumberAsDouble();
+        sx = scale.Get(0).GetNumberAsDouble();
+        sy = scale.Get(1).GetNumberAsDouble();
     }
-    if (sx != 1.0f || sy != 1.0f) {
-        input.uvScale = GfVec2f(sx, sy);
-    }
-
-    float tx = 0.0f;
-    float ty = 0.0f;
+    double tx = 0.0;
+    double ty = 0.0;
     if (offset.IsArray() && offset.ArrayLen() == 2) {
-        const tinygltf::Value& v0 = offset.Get(0);
-        const tinygltf::Value& v1 = offset.Get(1);
-        tx = v0.GetNumberAsDouble();
-        ty = v1.GetNumberAsDouble();
+        tx = offset.Get(0).GetNumberAsDouble();
+        ty = offset.Get(1).GetNumberAsDouble();
     }
 
-    if (tx != 0.0f || ty != 0.0f) {
-        input.uvTranslation = GfVec2f(tx, ty);
+    // KHR_texture_transform maps tc = offset + Rk(a)·S(s)·uv with Rk(a) = [[cos a, sin a],
+    // [-sin a, cos a]] (see utils/README.md). With the mesh V flip, the equivalent UsdTransform2d
+    // keeps the rotation and scale and moves the translation to (tx + sy·sin a, 1 - ty - sy·cos a).
+    const double rotationDegrees = theta * rad2deg;
+    const double ux = tx + sy * std::sin(theta);
+    const double uy = 1.0 - ty - sy * std::cos(theta);
+    if (!fitsInFloat(rotationDegrees) || !fitsInFloat(sx) || !fitsInFloat(sy) || !fitsInFloat(ux) ||
+        !fitsInFloat(uy)) {
+        TF_WARN("Ignoring KHR_texture_transform that can't be represented as a UsdTransform2d");
+        return true;
     }
+    input.uvRotation = static_cast<float>(rotationDegrees);
+    input.uvScale = GfVec2f(static_cast<float>(sx), static_cast<float>(sy));
+    input.uvTranslation = GfVec2f(static_cast<float>(ux), static_cast<float>(uy));
     return true;
 }
 
@@ -1113,10 +1107,21 @@ struct Volume
 {
     double thicknessFactor = 0.0;
     tinygltf::TextureInfo thicknessTexture; // g channel
-    // Note, the GLTF standard specifies a default of infinity, but ASM works better with 0
-    double attenuationDistance = 0.0;
+    double attenuationDistance = std::numeric_limits<double>::infinity();
     double attenuationColor[3] = { 1.0, 1.0, 1.0 };
 };
+
+float
+getOpenPbrTransmissionDepth(const Volume& volume)
+{
+    if (!std::isfinite(volume.attenuationDistance) ||
+        (volume.attenuationColor[0] == 1.0 && volume.attenuationColor[1] == 1.0 &&
+         volume.attenuationColor[2] == 1.0)) {
+        return 0.0f;
+    }
+    return static_cast<float>(std::clamp(
+      volume.attenuationDistance, 1.0e-6, static_cast<double>(std::numeric_limits<float>::max())));
+}
 
 bool
 importVolume(const tinygltf::ExtensionMap& extensions, Volume* volume)
@@ -1270,6 +1275,34 @@ importSubsurface(const tinygltf::ExtensionMap& extensions, Subsurface* subsurfac
 }
 
 // This is not a ratified extension yet!
+// KHR_materials_scatter
+struct Scatter
+{
+    double scatterStrengthFactor = 0.0;
+    tinygltf::TextureInfo scatterStrengthTexture; // a channel
+    double scatterAnisotropy = 0.0; // ASM does not support scatter anisotropy but OpenPBR does
+    double multiscatterColorFactor[3] = { 1.0, 1.0, 1.0 };
+    tinygltf::TextureInfo multiscatterColorTexture; // rgb channels
+};
+
+bool
+importScatter(const tinygltf::ExtensionMap& extensions, Scatter* scatter)
+{
+    auto extIt = extensions.find("KHR_materials_scatter");
+    if (extIt != extensions.end()) {
+        const tinygltf::Value& sssExt = extIt->second;
+        readDoubleArray(sssExt.Get("multiscatterColorFactor"), scatter->multiscatterColorFactor, 3);
+        readTextureInfo(sssExt.Get("multiscatterColorTexture"), scatter->multiscatterColorTexture);
+        readDoubleValue(sssExt.Get("scatterAnisotropy"), scatter->scatterAnisotropy);
+        readDoubleValue(sssExt.Get("scatterStrengthFactor"), scatter->scatterStrengthFactor);
+        readTextureInfo(sssExt.Get("scatterStrengthTexture"), scatter->scatterStrengthTexture);
+        return true;
+    }
+
+    return false;
+}
+
+// This is not a ratified extension yet!
 // KHR_materials_volume_scatter
 struct VolumeScatter
 {
@@ -1390,6 +1423,13 @@ convertAttenuationToOpenPBRSubsurface(const Volume& volume,
                                       float& subsurface_radius,
                                       GfVec3f& subsurface_radius_scale)
 {
+    if (getOpenPbrTransmissionDepth(volume) == 0.0f) {
+        // Keep a non-absorbing volume optically unbounded without authoring infinity in USD.
+        subsurface_radius = std::numeric_limits<float>::max();
+        subsurface_radius_scale = GfVec3f(1.0f);
+        return;
+    }
+
     GfVec3f attenuationColor =
       GfVec3f(volume.attenuationColor[0], volume.attenuationColor[1], volume.attenuationColor[2]);
 
@@ -1405,6 +1445,178 @@ convertAttenuationToOpenPBRSubsurface(const Volume& volume,
     GfVec3f mfp = GfCompDiv(GfVec3f(1.0f), extinctionCoefficient);
     subsurface_radius = std::fmaxf(std::fmaxf(mfp[0], std::fmaxf(mfp[1], mfp[2])), 1e-6f);
     subsurface_radius_scale = GfCompDiv(mfp, GfVec3f(subsurface_radius));
+}
+
+void
+convertScatterToOpenPBRSubsurfaceThinWalled(ImportGltfContext& ctx,
+                                            const Scatter& scatter,
+                                            OpenPbrMaterial& outMaterial)
+{
+    Input scatterStrength;
+    importInput(ctx,
+                outMaterial.displayName,
+                "scatterStrength",
+                scatterStrength,
+                scatter.scatterStrengthTexture,
+                AdobeTokens->a,
+                &scatter.scatterStrengthFactor);
+    if (scatterStrength.isEmpty()) {
+        scatterStrength.value = 0.0f;
+    }
+
+    Input transmission = outMaterial.transmission_weight;
+    if (transmission.isEmpty()) {
+        transmission.value = 0.0f;
+    }
+
+    std::vector<ImageAsset> translatorImages = ctx.usd->images;
+    InputTranslator inputTranslator(true, translatorImages, DEBUG_TAG);
+    if (!inputTranslator.translateThinWalledScatterWeights("scatterWeights",
+                                                           transmission,
+                                                           scatterStrength,
+                                                           outMaterial.transmission_weight,
+                                                           outMaterial.subsurface_weight)) {
+        TF_WARN("Failed to convert thin-walled scatter weights for material '%s'",
+                outMaterial.displayName.c_str());
+        return;
+    }
+
+    importColorInput(ctx,
+                     outMaterial.displayName,
+                     "multiscatterColor",
+                     outMaterial.subsurface_color,
+                     scatter.multiscatterColorTexture,
+                     scatter.multiscatterColorFactor,
+                     0.0f);
+    if (outMaterial.subsurface_color.isEmpty()) {
+        outMaterial.subsurface_color.value = GfVec3f(0.0f);
+    }
+    importValue1(outMaterial.subsurface_scatter_anisotropy, scatter.scatterAnisotropy);
+
+    appendTranslatedImagesToUsdData(
+      ctx, inputTranslator, { &outMaterial.transmission_weight, &outMaterial.subsurface_weight });
+}
+
+bool
+convertScatterToOpenPBRTransmissionVolume(ImportGltfContext& ctx,
+                                          const Scatter& scatter,
+                                          const Volume& volume,
+                                          OpenPbrMaterial& outMaterial)
+{
+    const float attenuationDistance = getOpenPbrTransmissionDepth(volume);
+    if (attenuationDistance == 0.0f) {
+        outMaterial.transmission_depth.value = 0.0f;
+        outMaterial.transmission_scatter.value = GfVec3f(0.0f);
+        return true;
+    }
+
+    Input multiscatterInput;
+    importColorInput(ctx,
+                     outMaterial.displayName,
+                     "multiscatter",
+                     multiscatterInput,
+                     scatter.multiscatterColorTexture,
+                     scatter.multiscatterColorFactor,
+                     0.0f);
+    if (multiscatterInput.isEmpty()) {
+        multiscatterInput.value = GfVec3f(0.0f);
+    }
+
+    Input scatterStrength;
+    importInput(ctx,
+                outMaterial.displayName,
+                "scatterStrength",
+                scatterStrength,
+                scatter.scatterStrengthTexture,
+                AdobeTokens->a,
+                &scatter.scatterStrengthFactor);
+
+    if (scatterStrength.isEmpty()) {
+        scatterStrength.value = 0.0f;
+    }
+
+    std::vector<ImageAsset> translatorImages = ctx.usd->images;
+    InputTranslator inputTranslator(true, translatorImages, DEBUG_TAG);
+    Input weightedMultiscatter;
+    const Input black{ VtValue(GfVec3f(0.0f)) };
+    if (!inputTranslator.translateLerp("weightedMultiscatter",
+                                       black,
+                                       multiscatterInput,
+                                       scatterStrength,
+                                       weightedMultiscatter,
+                                       true,
+                                       true)) {
+        TF_WARN("Failed to apply scatter strength for material '%s'",
+                outMaterial.displayName.c_str());
+        return false;
+    }
+
+    Input singleScatterAlbedo;
+    if (!inputTranslator.translateMultiscatterToSingleScatter("singleScatterAlbedo",
+                                                              weightedMultiscatter,
+                                                              scatter.scatterAnisotropy,
+                                                              singleScatterAlbedo,
+                                                              true)) {
+        TF_WARN("Failed to convert multiscatter albedo for material '%s'",
+                outMaterial.displayName.c_str());
+        return false;
+    }
+
+    // When moving to OpenPBR 1.2, the following code can be removed.
+    // OpenPBR 1.2 defines transmission_scatter as the single scatter albedo,
+    // so we don't need to calculate the extinction times depth anymore.
+    const GfVec3f attenuationColor(
+      std::clamp(static_cast<float>(volume.attenuationColor[0]), 1.0e-6f, 1.0f),
+      std::clamp(static_cast<float>(volume.attenuationColor[1]), 1.0e-6f, 1.0f),
+      std::clamp(static_cast<float>(volume.attenuationColor[2]), 1.0e-6f, 1.0f));
+
+    const GfVec3f extinctionTimesDepth(-std::log(attenuationColor[0]),
+                                       -std::log(attenuationColor[1]),
+                                       -std::log(attenuationColor[2]));
+    Input extinctionTimesDepthInput;
+    extinctionTimesDepthInput.value = extinctionTimesDepth;
+
+    Input transmissionScatter;
+    if (!inputTranslator.translateProduct("transmissionScatter",
+                                          singleScatterAlbedo,
+                                          extinctionTimesDepthInput,
+                                          transmissionScatter,
+                                          true,
+                                          true)) {
+        TF_WARN("Failed to scale transmission scatter for material '%s'",
+                outMaterial.displayName.c_str());
+        return false;
+    }
+
+    if (transmissionScatter.image >= 0) {
+        auto [valid, image] = inputTranslator.getDecodedImage(transmissionScatter.image);
+        if (!valid) {
+            TF_WARN("Failed to decode transmission scatter for material '%s'",
+                    outMaterial.displayName.c_str());
+            return false;
+        }
+        // Quantizing the single-scatter representation to 8 bits loses substantial color
+        // information near unit albedo. Keep the existing color encoding in a float texture.
+        ImageAsset asset;
+        asset.name = "transmissionScatter";
+        asset.uri = "transmissionScatter-" + std::to_string(ctx.usd->images.size()) + ".exr";
+        asset.format = ImageFormatExr;
+        if (!image.write(asset)) {
+            TF_WARN("Failed to encode transmission scatter for material '%s'",
+                    outMaterial.displayName.c_str());
+            return false;
+        }
+        auto& translatedImages = inputTranslator.getImages();
+        transmissionScatter.image = static_cast<int>(translatedImages.size());
+        translatedImages.push_back(std::move(asset));
+    }
+
+    appendTranslatedImagesToUsdData(ctx, inputTranslator, { &transmissionScatter });
+    outMaterial.transmission_scatter = std::move(transmissionScatter);
+    outMaterial.transmission_color.value = attenuationColor;
+    outMaterial.transmission_depth.value = attenuationDistance;
+    importValue1(outMaterial.transmission_scatter_anisotropy, scatter.scatterAnisotropy);
+    return true;
 }
 
 // Convert the volume scatter properties to be used as subsurface slab in OpenPBR.
@@ -1432,43 +1644,25 @@ convertVolumeScatterToOpenPBRSubsurface(ImportGltfContext& ctx,
     importValue1(outMaterial.subsurface_scatter_anisotropy, volumeScatter.scatterAnisotropy);
 }
 
-// Convert the volume scatter properties to be used as transmission scatter in OpenPBR. Note that
-// this follows the spec of OpenPBR 1.2, not 1.1. In 1.2, transmission_scatter is defined directly
-// as the single scatter albedo.
-void
+// Legacy volume scattering uses the same OpenPBR representation as KHR_materials_scatter,
+// with unit strength.
+bool
 convertVolumeScatterToOpenPBRTransmission(ImportGltfContext& ctx,
                                           const VolumeScatter& volumeScatter,
                                           const Volume& volume,
                                           OpenPbrMaterial& outMaterial)
 {
-    Input multiscatterInput;
-    importColorInput(ctx,
-                     outMaterial.displayName,
-                     "multiscatter",
-                     multiscatterInput,
-                     volumeScatter.multiscatterColorTexture,
-                     volumeScatter.multiscatterColorFactor,
-                     0.0f);
-
-    const size_t numOriginalImages = ctx.usd->images.size();
-    std::vector<ImageAsset> translatorImages = ctx.usd->images;
-    InputTranslator inputTranslator(true, translatorImages, DEBUG_TAG);
-    inputTranslator.translateMultiscatterToSingleScatter("transmissionScatter",
-                                                         multiscatterInput,
-                                                         volumeScatter.scatterAnisotropy,
-                                                         outMaterial.transmission_scatter);
-    if (outMaterial.transmission_scatter.image >= 0) {
-        outMaterial.transmission_scatter.image =
-          static_cast<int>(numOriginalImages) + outMaterial.transmission_scatter.image;
+    Scatter scatter;
+    scatter.scatterStrengthFactor = 1.0;
+    scatter.scatterAnisotropy = volumeScatter.scatterAnisotropy;
+    scatter.multiscatterColorTexture = volumeScatter.multiscatterColorTexture;
+    for (int c = 0; c < 3; ++c) {
+        scatter.multiscatterColorFactor[c] = volumeScatter.multiscatterColorFactor[c];
     }
-    for (ImageAsset& img : inputTranslator.getImages()) {
-        ctx.usd->images.push_back(std::move(img));
-    }
-
-    importValue1(outMaterial.transmission_scatter_anisotropy, volumeScatter.scatterAnisotropy);
+    return convertScatterToOpenPBRTransmissionVolume(ctx, scatter, volume, outMaterial);
 }
 
-void
+bool
 importMaterials(ImportGltfContext& ctx)
 {
     // map used to track created textures converted from specular glossiness to avoid duplication
@@ -1539,7 +1733,7 @@ importMaterials(ImportGltfContext& ctx)
                                   diffuseColor,
                                   AdobeTokens->rgb,
                                   AdobeTokens->sRGB);
-                    importTextureTransform(gm.extensions, diffuseColor);
+                    importTextureTransform(diffuseTextureInfo.extensions, diffuseColor);
 
                     if (gm.alphaMode == "BLEND" || gm.alphaMode == "MASK") {
                         opacity = diffuseColor;
@@ -1567,7 +1761,7 @@ importMaterials(ImportGltfContext& ctx)
                                   specularColor,
                                   AdobeTokens->rgb,
                                   AdobeTokens->sRGB);
-                    importTextureTransform(gm.extensions, specularColor);
+                    importTextureTransform(specularTextureInfo.extensions, specularColor);
                 }
 
                 translateSpecularGlossinessToMetallicRoughness(ctx,
@@ -1877,7 +2071,7 @@ importMaterials(ImportGltfContext& ctx)
 
                 Volume volume;
                 if (importVolume(gm.extensions, &volume)) {
-                    if (hasTransmission) {
+                    if (hasTransmission || hasSubsurface) {
                         thinWalled = false;
                         importInput(ctx,
                                     m.displayName,
@@ -1886,12 +2080,12 @@ importMaterials(ImportGltfContext& ctx)
                                     volume.thicknessTexture,
                                     AdobeTokens->g,
                                     &volume.thicknessFactor);
-                        importValue1(m.transmission_depth, volume.attenuationDistance);
+                    }
+                    if (hasTransmission) {
+                        importValue1(m.transmission_depth, getOpenPbrTransmissionDepth(volume));
                         importValue3(m.transmission_color, volume.attenuationColor);
                     }
                     if (hasSubsurface) {
-                        thinWalled = false;
-
                         float subsurface_radius = 0.0f;
                         GfVec3f subsurface_radius_scale(1.0f);
                         convertAttenuationToOpenPBRSubsurface(
@@ -1906,17 +2100,30 @@ importMaterials(ImportGltfContext& ctx)
                     }
                 }
 
-                if (!thinWalled) {
+                Scatter scatter;
+                // If KHR_materials_scatter doesn't exist, look for legacy scatter extensions,
+                // which are only defined on volumetric materials.
+                if (importScatter(gm.extensions, &scatter)) {
+                    if (thinWalled) {
+                        convertScatterToOpenPBRSubsurfaceThinWalled(ctx, scatter, m);
+                        hasSubsurface = true;
+                    } else {
+                        if (!convertScatterToOpenPBRTransmissionVolume(ctx, scatter, volume, m)) {
+                            return false;
+                        }
+                    }
+                } else if (!thinWalled) {
                     VolumeScatter volumeScatter;
                     if (importVolumeScatter(gm.extensions, &volumeScatter)) {
                         if (hasSubsurface) {
                             convertVolumeScatterToOpenPBRSubsurface(ctx, volumeScatter, volume, m);
                         }
                         if (hasTransmission) {
-                            convertVolumeScatterToOpenPBRTransmission(
-                              ctx, volumeScatter, volume, m);
+                            if (!convertVolumeScatterToOpenPBRTransmission(
+                                  ctx, volumeScatter, volume, m)) {
+                                return false;
+                            }
                         }
-
                     } else {
                         Subsurface subsurface;
                         if (importSubsurface(gm.extensions, &subsurface)) {
@@ -2007,6 +2214,10 @@ importMaterials(ImportGltfContext& ctx)
             } else if (gm.occlusionTexture.strength != 1.0) {
                 importValue1(m.occlusion, gm.occlusionTexture.strength);
             }
+            if (m.clearcoatModelsTransmissionTint) {
+                m.geometry_coat_normal = m.geometry_normal;
+                m.geometry_coat_tangent = m.geometry_tangent;
+            }
         } else {
             Material& m = ctx.usd->materials[i];
             m.displayName = gm.name.empty() ? "Material" + std::to_string(i) : gm.name;
@@ -2052,7 +2263,7 @@ importMaterials(ImportGltfContext& ctx)
                                   diffuseColor,
                                   AdobeTokens->rgb,
                                   AdobeTokens->sRGB);
-                    importTextureTransform(gm.extensions, diffuseColor);
+                    importTextureTransform(diffuseTextureInfo.extensions, diffuseColor);
                     if (gm.alphaMode == "BLEND" || gm.alphaMode == "MASK") {
                         opacity = diffuseColor;
                         importTexture(ctx.gltf,
@@ -2078,7 +2289,7 @@ importMaterials(ImportGltfContext& ctx)
                                   specularColor,
                                   AdobeTokens->rgb,
                                   AdobeTokens->sRGB);
-                    importTextureTransform(gm.extensions, specularColor);
+                    importTextureTransform(specularTextureInfo.extensions, specularColor);
                 }
                 translateSpecularGlossinessToMetallicRoughness(ctx,
                                                                specGlossTextureCache,
@@ -2359,6 +2570,14 @@ importMaterials(ImportGltfContext& ctx)
                 }
                 Volume volume;
                 if (importVolume(gm.extensions, &volume) && volume.thicknessFactor > 0.0) {
+                    // Note, the GLTF standard specifies a default of infinity, but ASM works better
+                    // with 0
+                    if (!std::isfinite(volume.attenuationDistance)) {
+                        volume.attenuationDistance = 0.0;
+                    }
+                    volume.attenuationDistance =
+                      std::min(volume.attenuationDistance,
+                               static_cast<double>(std::numeric_limits<float>::max()));
                     importInput(ctx,
                                 m.displayName,
                                 "thickness",
@@ -2459,6 +2678,7 @@ importMaterials(ImportGltfContext& ctx)
             }
         }
     }
+    return true;
 }
 
 void
@@ -2503,8 +2723,11 @@ importMeshJointWeights(const tinygltf::Model& model,
         ++numJointSets;
     }
 
-    int jointCounts[MaxJointWeightSets];
-    int weightCounts[MaxJointWeightSets];
+    // Use size_t for the element counts: getAccessorElementCount returns size_t and these values
+    // drive array sizing below. Narrowing to int could turn a large count negative and produce a
+    // huge size_t on resize (a negative-size allocation).
+    size_t jointCounts[MaxJointWeightSets];
+    size_t weightCounts[MaxJointWeightSets];
     for (int i = 0; i < numJointSets; ++i) {
         jointCounts[i] = getAccessorElementCount(model, jointsIndices[i]);
         weightCounts[i] = getAccessorElementCount(model, weightsIndices[i]);
@@ -2562,7 +2785,7 @@ importMeshJointWeights(const tinygltf::Model& model,
         }
     }
 
-    const int vertexCount = jointCounts[0];
+    const size_t vertexCount = jointCounts[0];
 
     mesh.joints = PXR_NS::VtArray<int>(vertexCount * numJointSets * 4);
     mesh.weights = PXR_NS::VtArray<float>(vertexCount * numJointSets * 4);
@@ -2591,7 +2814,7 @@ importMeshJointWeights(const tinygltf::Model& model,
         // contiguous set of N*4 values per vertex
         int* jointsDst = reinterpret_cast<int*>(mesh.joints.data());
         float* weightsDst = reinterpret_cast<float*>(mesh.weights.data());
-        for (int i = 0; i < vertexCount; ++i) {
+        for (size_t i = 0; i < vertexCount; ++i) {
             for (int j = 0; j < numJointSets; ++j) {
                 memcpy(jointsDst, joints[j].data() + 4 * i, 4 * sizeof(int));
                 memcpy(weightsDst, weights[j].data() + 4 * i, 4 * sizeof(float));
@@ -2620,15 +2843,26 @@ importMeshJointWeights(const tinygltf::Model& model,
 void
 getIndices(const tinygltf::Model& model,
            int indicesIndex,
-           int numVertices,
+           size_t numVertices,
            PXR_NS::VtArray<int>& dst)
 {
-    if (indicesIndex >= 0) {
+    if (indicesIndex >= 0 && accessorDataFitsBufferView(model, indicesIndex)) {
         dst.resize(getAccessorElementCount(model, indicesIndex));
         // Mesh indices can only be scalar
         constexpr bool isScalar = true;
         readAccessorInts(model, indicesIndex, dst, isScalar);
     } else {
+        // A negative index means there is no index accessor. A present-but-invalid accessor
+        // (whose declared count does not fit its buffer view) must NOT be trusted to size dst:
+        // accessor.count is attacker-controlled and resizing to a bogus multi-billion count
+        // allocates gigabytes before any data is read, a memory-exhaustion DoS. In both cases
+        // fall back to sequential indices over the actual vertex count.
+        if (indicesIndex >= 0) {
+            TF_WARN("Index accessor %d does not fit its buffer view; ignoring the declared index "
+                    "count and generating sequential indices for %zu vertices",
+                    indicesIndex,
+                    numVertices);
+        }
         dst.resize(numVertices);
 
         // Fills dst with increasing values starting at 0
@@ -3194,6 +3428,17 @@ importSkeletons(ImportGltfContext& ctx)
                   ibmAccessor.bufferView,
                   bufferView.buffer,
                   skeleton.displayName.c_str());
+                continue;
+            }
+
+            // getAccessorElementCount returns 0 for an accessor that does not fit its buffer view,
+            // which would leave inverseBindMatricesFloat empty while the loop below indexes
+            // skin.joints.size() elements. Guard against that out-of-bounds read.
+            if (!accessorDataFitsBufferView(*ctx.gltf, skin.inverseBindMatrices)) {
+                TF_WARN("Inverse bind matrices accessor %d does not fit its buffer view for skin "
+                        "'%s'; skipping",
+                        skin.inverseBindMatrices,
+                        skeleton.displayName.c_str());
                 continue;
             }
 
@@ -4215,6 +4460,7 @@ static const std::set<std::string> supportedExtension = {
 
     // In-development extensions
     "KHR_materials_diffuse_transmission",
+    "KHR_materials_scatter",
     "KHR_materials_volume_scatter",
     "KHR_materials_coat",
     "KHR_materials_fuzz",
@@ -4294,7 +4540,9 @@ importGltf(const ImportGltfOptions& options,
     importCameras(ctx);
 
     if (options.importMaterials) {
-        importMaterials(ctx);
+        if (!importMaterials(ctx)) {
+            return false;
+        }
         TF_DEBUG_MSG(FILE_FORMAT_GLTF, "Materials import completed successfully\n");
     }
     if (options.importLights) {

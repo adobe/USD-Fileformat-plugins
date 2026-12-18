@@ -234,6 +234,7 @@ mapMaterialStructToOpenPbrMaterialStruct(const Material& material)
     }
     result.clearcoatModelsTransmissionTint = material.clearcoatModelsTransmissionTint;
     result.isUnlit = material.isUnlit;
+    result.customAttributes = material.customAttributes;
 
     return result;
 }
@@ -287,6 +288,7 @@ mapOpenPbrMaterialStructToMaterialStruct(const OpenPbrMaterial& material)
     }
     outputMaterial.clearcoatModelsTransmissionTint = material.clearcoatModelsTransmissionTint;
     outputMaterial.isUnlit = material.isUnlit;
+    outputMaterial.customAttributes = material.customAttributes;
 
     return outputMaterial;
 }

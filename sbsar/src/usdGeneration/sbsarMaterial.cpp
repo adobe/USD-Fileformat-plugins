@@ -90,8 +90,9 @@ initDefaultMaterialInputs(SdfAbstractData* sdfData,
             // XXX: In the future we should switch these tokens to GfColorSpaceNames, which
             // specifies a larger set of color spaces. For now we stick to "srgb_texture" and "raw",
             // which are MaterialX supported and recognized color space names.
-            const TfToken& colorSpace =
-              isColorUsage(usage) ? MtlXTokens->srgb_texture : AdobeTokens->raw;
+            const TfToken colorSpace = getImageColorSpace(usage, graphDesc) == AdobeTokens->sRGB
+                                         ? MtlXTokens->srgb_texture
+                                         : AdobeTokens->raw;
             setAttributeMetadata(
               sdfData, textureAssetPath, SdfFieldKeys->ColorSpace, VtValue(colorSpace));
             // Not setting a default value here, so that it has to be overwritten in the payload
@@ -170,11 +171,24 @@ setMaterialValues(SdfAbstractData* sdfData,
 
         auto defaultIt = default_channels.find(usage);
         if (defaultIt != default_channels.end()) {
-            SdfPath inputPath =
-              createShaderInput(sdfData, materialPath, usage, defaultIt->second.type);
             std::string infoPath = generateSbsarInfoPath(usage, graphName, sbsarHash, jsParams);
-            setAttributeDefaultValue(
-              sdfData, inputPath, renderSbsarValue(packagePath, infoPath), defaultIt->second.type);
+            VtValue value = renderSbsarValue(packagePath, infoPath);
+            if (value.IsEmpty()) {
+                TF_WARN("Failed to render constant SBSAR value for usage %s", usage.c_str());
+                continue;
+            }
+
+            // We derive the SdfValueTypeName from the actual VtValue that the SBSAR engine
+            // rendered. We currently do not coerce it to a known type for the usage.
+            SdfValueTypeName typeName = SdfSchema::GetInstance().FindType(value);
+            SdfPath inputPath = createShaderInput(sdfData, materialPath, usage, typeName);
+            setAttributeDefaultValue(sdfData, inputPath, value, typeName);
+            TF_DEBUG(FILE_FORMAT_SBSAR)
+              .Msg("  [%s] %s: '%s' (%s)\n",
+                   usage.c_str(),
+                   inputPath.GetText(),
+                   TfStringify(value).c_str(),
+                   typeName.GetAsToken().GetText());
         }
     }
 }

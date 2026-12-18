@@ -235,8 +235,8 @@ def Xform "Scene"
                 def Shader "specular_roughness_uv_transform"
                 {
                     uniform token info:id = "ND_place2d_vector2"
-                    float2 inputs:offset = (0.12, 3.45)
-                    float inputs:rotate = 15
+                    float2 inputs:offset = (-0.12, -3.45)
+                    float inputs:rotate = -15
                     float2 inputs:scale = (0.6666667, 1.3333334)
                     float2 inputs:texcoord.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     float2 outputs:out
@@ -245,9 +245,12 @@ def Xform "Scene"
                 def Shader "specular_roughness"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
-                    float4 inputs:bias = (0.1, 0, 0, 0)
+                    color4f inputs:bias = (0.1, 0, 0, 0)
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:specularRoughnessTexture>
-                    float4 inputs:scale = (0.55, 1, 1, 1)
+                    color4f inputs:scale = (0.55, 1, 1, 1)
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/specular_roughness_uv_transform.outputs:out>
                     string inputs:wrapS = "constant"
                     string inputs:wrapT = "constant"
@@ -257,6 +260,9 @@ def Xform "Scene"
                 def Shader "coat_weight"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:coatOpacityTexture>
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"
@@ -267,8 +273,8 @@ def Xform "Scene"
                 def Shader "emission_color_uv_transform"
                 {
                     uniform token info:id = "ND_place2d_vector2"
-                    float2 inputs:offset = (0.12, 3.45)
-                    float inputs:rotate = 15
+                    float2 inputs:offset = (-0.12, -3.45)
+                    float inputs:rotate = -15
                     float2 inputs:scale = (0.6666667, 1.3333334)
                     float2 inputs:texcoord.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     float2 outputs:out
@@ -277,12 +283,12 @@ def Xform "Scene"
                 def Shader "emission_color"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
-                    float4 inputs:bias = (0.1, 0.2, 0.3, 0)
+                    color4f inputs:bias = (0.1, 0.2, 0.3, 0)
                     asset inputs:file (
                         colorSpace = "srgb_texture"
                     )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:emissiveTexture>
-                    float4 inputs:scale = (1, 2, 0.5, 1)
+                    color4f inputs:scale = (1, 2, 0.5, 1)
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/emission_color_uv_transform.outputs:out>
                     string inputs:wrapS = "clamp"
                     string inputs:wrapT = "mirror"
@@ -292,6 +298,9 @@ def Xform "Scene"
                 def Shader "geometry_normal"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:normalTexture>
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"
@@ -316,9 +325,12 @@ def Xform "Scene"
                 def Shader "geometry_coat_normal"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
-                    float4 inputs:bias = (0, 1, 0, 0)
+                    color4f inputs:bias = (0, 1, 0, 0)
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:coatNormalTexture>
-                    float4 inputs:scale = (1, -1, 1, 1)
+                    color4f inputs:scale = (1, -1, 1, 1)
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"
                     string inputs:wrapT = "periodic"
@@ -342,6 +354,9 @@ def Xform "Scene"
                 def Shader "occlusion"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/TextureTestMaterial.inputs:ambientOcclusionTexture>
                     float2 inputs:st.connect = </Scene/Materials/TextureTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"
@@ -404,6 +419,9 @@ def Xform "Scene"
                 def Shader "geometry_normal"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/ScaledNormalTestMaterial.inputs:normalTexture>
                     float2 inputs:st.connect = </Scene/Materials/ScaledNormalTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"
@@ -429,6 +447,9 @@ def Xform "Scene"
                 def Shader "geometry_coat_normal"
                 {
                     uniform token info:id = "ND_UsdUVTexture_23"
+                    asset inputs:file (
+                        colorSpace = "raw"
+                    )
                     asset inputs:file.connect = </Scene/Materials/ScaledNormalTestMaterial.inputs:coatNormalTexture>
                     float2 inputs:st.connect = </Scene/Materials/ScaledNormalTestMaterial/OpenPBR/texCoordReader.outputs:out>
                     string inputs:wrapS = "periodic"

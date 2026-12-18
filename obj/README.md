@@ -57,6 +57,27 @@ Allows importing OBJ files with vertex color (#MRGB tag)
     UsdStageRefPtr stage = UsdStage::Open("cube.obj:SDF_FORMAT_ARGS:objOriginalColorSpace=sRGB")
     ```
 
+**Referenced asset paths (`mtllib` and `map_*`):**
+
+Material libraries (`mtllib`) and texture maps (`map_Kd`, `map_Ks`, `bump`, `norm`, ...) must be
+given as relative paths that resolve to a location *inside* the directory that contains the OBJ
+file. A reference that points outside that directory is rejected: it is skipped, a warning is
+logged, and the import continues (a rejected `mtllib` contributes no materials; a rejected `map_*`
+contributes no texture). The import never fails because of a rejected reference.
+
+The following reference forms are rejected:
+
+- Absolute paths — POSIX (`/etc/passwd`), Windows drive (`C:\tex\a.png`, `C:/tex/a.png`) and
+  drive-relative (`C:a.png`).
+- UNC / network paths (`\\host\share\a.png`, `//host/share/a.png`).
+- Parent-directory traversal (`../secret.png`, `sub/../../secret.png`), including Windows aliases
+  of `..` such as `.. ` (dot-dot-space) and `...`.
+- Paths containing NUL or other control characters.
+
+The supported packaging pattern is nested relative references — a texture or material library in a
+subfolder alongside the OBJ (for example `mtllib materials/model.mtl` and `map_Kd textures/diffuse.png`)
+resolves and loads normally, as long as the resolved path stays within the OBJ's directory.
+
 **Export:**
 
 Meshes distributed in the node hierarchy in USD will be transformed by their global transform

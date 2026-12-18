@@ -551,16 +551,24 @@ importAnisotropyDataOpenPBR(ImportGltfContext& ctx,
                       AdobeTokens->rgb,
                       AdobeTokens->raw);
         importTextureTransform(gm.extensions, anisotropyInput);
-        const ImageAsset& anisotropyImageAsset = ctx.usd->images[anisotropyInput.image];
-        anisotropySrcImage.read(anisotropyImageAsset, anisotropySrcImage.channels);
+        // importImage returns -1 when the texture references an invalid/out-of-range source
+        // image, and importTexture propagates that -1 into anisotropyInput.image. Guard before
+        // indexing ctx.usd->images to avoid an out-of-bounds ImageAsset read (mirrors the
+        // roughness-image guard above and the specular/glossiness image guards).
+        if (anisotropyInput.image >= 0) {
+            const ImageAsset& anisotropyImageAsset = ctx.usd->images[anisotropyInput.image];
+            anisotropySrcImage.read(anisotropyImageAsset, anisotropySrcImage.channels);
 
-        if (isSingleValueImage(anisotropySrcImage)) {
-            anisotropyData.strength = anisotropySrcImage.pixels[2] * strengthFactor;
+            if (isSingleValueImage(anisotropySrcImage)) {
+                anisotropyData.strength = anisotropySrcImage.pixels[2] * strengthFactor;
 
-            anisotropyData.rotation = calculateOpenPBRImageRotation(
-              anisotropySrcImage.pixels[0], anisotropySrcImage.pixels[1], anisotropyData.rotation);
-        } else {
-            hasTexture = true;
+                anisotropyData.rotation =
+                  calculateOpenPBRImageRotation(anisotropySrcImage.pixels[0],
+                                                anisotropySrcImage.pixels[1],
+                                                anisotropyData.rotation);
+            } else {
+                hasTexture = true;
+            }
         }
     }
 

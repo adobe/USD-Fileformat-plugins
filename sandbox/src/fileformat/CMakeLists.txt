@@ -108,6 +108,16 @@ else()
         set(PLUG_INFO_PROXY_PLUGIN_PATH ".")
     endif()
 endif()
+
+# SdfMetadata aggregated from every sandboxed format (see cmake/AddUsdFileformat.cmake). Injected
+# into the proxy plugInfo so the host SdfSchema registers these fields; without it they are
+# unauthorable host-side and get_plugins_sdfmetadata() omits them.
+get_property(PLUG_INFO_SANDBOXED_SDFMETADATA GLOBAL PROPERTY USD_FILEFORMATS_SANDBOXED_SDFMETADATA)
+if(NOT PLUG_INFO_SANDBOXED_SDFMETADATA)
+    set(PLUG_INFO_SANDBOXED_SDFMETADATA "{}")
+endif()
+message(STATUS "Sandboxed SdfMetadata: ${PLUG_INFO_SANDBOXED_SDFMETADATA}")
+
 configure_file(plugInfo.json.in plugInfo.json)
 set_target_properties(usdSandboxProxy PROPERTIES RESOURCE ${CMAKE_CURRENT_BINARY_DIR}/plugInfo.json)
 

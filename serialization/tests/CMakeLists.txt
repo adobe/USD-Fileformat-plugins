@@ -4,6 +4,7 @@ include(GoogleTest)
 set(TARGET_NAME serializationLibTests)
 
 add_executable(${TARGET_NAME}
+    testBoundsCheck.cpp
     testBuffer.cpp
 )
 

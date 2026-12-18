@@ -147,7 +147,10 @@ addUsdPreviewSurfaceImpl(SdfAbstractData* sdfData,
         if (hasUsage(usage, graphDesc)) {
             auto it = mapBindings.find(usage);
             if (it != mapBindings.end()) {
-                const BindInfo& bindInfo = it->second;
+                BindInfo bindInfo = it->second;
+                if (hasImageUsage(usage, graphDesc)) {
+                    bindInfo.color_space = getImageColorSpace(usage, graphDesc);
+                }
 
                 // Get the path of the texture attribute on the Material prim
                 std::string texAssetName = getTextureAssetName(usage);

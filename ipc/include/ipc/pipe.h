@@ -165,6 +165,16 @@ public:
 #endif
     }
 
+    /** @return the raw OS handle/fd (for building a child's inherit list). */
+    NativeHandle Native() const
+    {
+#if IPC_IS_WINDOWS
+        return _handle;
+#else
+        return _fd;
+#endif
+    }
+
 private:
 #if IPC_IS_WINDOWS
     HANDLE _handle = INVALID_HANDLE_VALUE;

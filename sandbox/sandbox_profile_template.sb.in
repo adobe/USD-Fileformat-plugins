@@ -2,7 +2,7 @@
 (deny default)
 (debug allow)
 
-; Allow process execution, execvp else error 71 is thrown
+; Allow process execution; without it, sandbox-exec's exec of the worker is denied and it exits 71
 (allow process-exec)
 (allow sysctl-read)
 (allow ipc-posix-shm-read*)

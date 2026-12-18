@@ -16,9 +16,12 @@ governing permissions and limitations under the License.
 
 #include <sandbox/hardening/hardening.h>
 
+#include "hardeningEnv.h"
+
 #include <pxr/base/tf/diagnostic.h>
 
 // Linux headers needed for namespace hardening
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -121,10 +124,10 @@ formatIdMapLine(char* buf, unsigned long id)
 }
 
 LaunchHardening
-BuildLaunchHardening(const LaunchHardeningArgs& /*args*/)
+BuildLaunchHardening(const LaunchHardeningArgs& args)
 {
+    // commandPrefixArgs stays empty: Linux uses the pre-exec hook, not a prefix.
     LaunchHardening result;
-    result.commandPrefix = "";
 
     // The pre-exec hook runs in the forked child after fork() but before exec(). Only
     // async-signal-safe calls are permitted here. open/close/write/getuid/getgid/_exit are on the
@@ -167,13 +170,12 @@ BuildLaunchHardening(const LaunchHardeningArgs& /*args*/)
         return true;
     };
 
-    return result;
-}
+    result.environment = BuildBaseChildEnvironment(args.proxyPluginPath, args.unsafePluginRoot);
+    if (const char* ld = std::getenv("LD_LIBRARY_PATH")) {
+        result.environment["LD_LIBRARY_PATH"] = ld;
+    }
 
-std::string
-GetShmNamePrefix()
-{
-    return "/UsdSHM_";
+    return result;
 }
 
 bool

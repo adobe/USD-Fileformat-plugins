@@ -51,7 +51,7 @@ The following dependencies are needed:
 | [Happly](https://github.com/nmwsharp/happly.git)                        | cfa2611     | usdply          | no  |
 | [Spherical Harmonics](https://github.com/google/spherical-harmonics)    | ccb6c7f     | usdply, usdspz  | no  |
 | [Spz](https://github.com/nianticlabs/spz)                               | fd4e2a5     | usdspz          | no  |
-| [Substance](https://developer.adobe.com/substance3d-sdk/)               | 9.4.1       | usdsbsar        | no  |
+| [Substance](https://developer.adobe.com/substance3d-sdk/)               | 9.6.1       | usdsbsar        | no  |
 
 
 ## Coding Standards
@@ -98,7 +98,7 @@ If USD was built with Python (default behavior with the build script), ensure th
 
 * Substance SDK Integration
   1. Download the SDK: Visit the [Adobe Developer Console](https://developer.adobe.com/console/servicesandapis#) and log in or create an account if necessary.
-  2. Locate the SDK: Use the search bar to find the ‘Adobe Substance 3D Materials SDK’.  Version 9.4.1
+  2. Locate the SDK: Use the search bar to find the ‘Adobe Substance 3D Materials SDK’.  Version 9.6.1
 
 ### 2. Get it
 ```

@@ -16,6 +16,7 @@ governing permissions and limitations under the License.
 #include <assetPath/assetPathParser.h>
 
 #include <sbsarDebug.h>
+#include <substance/pixelformat.h>
 
 #include <pxr/base/arch/hash.h>
 #include <pxr/base/gf/vec4f.h>
@@ -515,6 +516,21 @@ hasImageUsage(const std::string& usage, const GraphDesc& graphDesc)
         }
     }
     return false;
+}
+
+TfToken
+getImageColorSpace(const std::string& usage, const GraphDesc& graphDesc)
+{
+    // Match the renderer's last-image-wins cache policy for duplicate usages.
+    for (auto output = graphDesc.mOutputs.rbegin(); output != graphDesc.mOutputs.rend(); ++output) {
+        for (const auto& channel : output->mChannelsStr) {
+            if (usage == channel.c_str() && output->isImage()) {
+                return (output->mFormat & Substance_PF_sRGB) ? AdobeTokens->sRGB : AdobeTokens->raw;
+            }
+        }
+    }
+    TF_CODING_ERROR("No image output for SBSAR usage '%s'", usage.c_str());
+    return {};
 }
 
 std::pair<bool, SubstanceIOType>

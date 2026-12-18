@@ -13,13 +13,43 @@ governing permissions and limitations under the License.
 #pragma once
 
 #include <ipc/api.h>
+#include <ipc/platformConfig.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace adobe::usd::ipc {
+
+/**
+ * Optional callback run in the child process after fork() but before exec() — POSIX only
+ * (hence the name). This is the window POSIX gives you to harden or reconfigure the child
+ * before the target binary starts: enter namespaces, install a seccomp filter, drop
+ * privileges, etc. Return true to proceed to exec(); return false to abort, in which case
+ * the implementation must terminate the child (_exit) rather than unwind back into the
+ * parent.
+ *
+ * Windows has no fork/exec model — CreateProcess launches the target binary directly — so
+ * there is no equivalent in-child window, and implementations ignore this callback there.
+ * Callers needing the same effect on Windows use another mechanism (e.g. a restricted token
+ * or job object at creation time, or the child reconfiguring itself at the start of main()).
+ */
+using PosixPreExecHook = std::function<bool()>;
+
+/**
+ * Inputs for launching a child. environment empty => inherit the host environment (back-compat).
+ * inheritHandles empty => no handle restriction (back-compat). The sandbox host always populates
+ * both; generic callers may leave them empty.
+ */
+struct LaunchOptions
+{
+    std::vector<std::string> commandAndArgs;        // [0] = executable
+    std::map<std::string, std::string> environment; // empty => inherit host env
+    std::vector<NativeHandle> inheritHandles; // handles allowed to cross; empty => unrestricted
+    PosixPreExecHook preExecHook = nullptr;
+};
 
 /**
  * Abstract interface for launching and waiting on a child process. Platform-specific
@@ -28,34 +58,18 @@ namespace adobe::usd::ipc {
 class IPC_API Process
 {
 public:
-    /**
-     * Optional callback run in the child process after fork() but before exec() — POSIX only
-     * (hence the name). This is the window POSIX gives you to harden or reconfigure the child
-     * before the target binary starts: enter namespaces, install a seccomp filter, drop
-     * privileges, etc. Return true to proceed to exec(); return false to abort, in which case
-     * the implementation must terminate the child (_exit) rather than unwind back into the
-     * parent.
-     *
-     * Windows has no fork/exec model — CreateProcess launches the target binary directly — so
-     * there is no equivalent in-child window, and implementations ignore this callback there.
-     * Callers needing the same effect on Windows use another mechanism (e.g. a restricted token
-     * or job object at creation time, or the child reconfiguring itself at the start of main()).
-     */
-    using PosixPreExecHook = std::function<bool()>;
+    using PosixPreExecHook = adobe::usd::ipc::PosixPreExecHook;
 
     virtual ~Process() = default;
 
     /**
      * Launch a child process.
      *
-     * @param commandAndArgs The executable path followed by its arguments.
-     *                       commandAndArgs[0] is the executable.
-     * @param preExecHook Optional POSIX-only hook (see PosixPreExecHook) run in the child after
-     *                    fork, before exec. Ignored on Windows.
+     * @param options Command, environment, inheritable handles, and (POSIX-only) pre-exec hook.
+     *                See LaunchOptions.
      * @return true if the process was launched successfully.
      */
-    virtual bool Launch(const std::vector<std::string>& commandAndArgs,
-                        PosixPreExecHook preExecHook = nullptr) = 0;
+    virtual bool Launch(const LaunchOptions& options) = 0;
 
     /**
      * Block until the child process has exited.

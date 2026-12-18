@@ -22,6 +22,8 @@ governing permissions and limitations under the License.
 
 #include "api.h"
 #include "common.h"
+#include <map>
+#include <optional>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/quath.h>
@@ -29,6 +31,8 @@ governing permissions and limitations under the License.
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/pxr.h>
+#include <pxr/usd/sdf/types.h>
+#include <pxr/usd/sdf/valueTypeName.h>
 #include <pxr/usd/usd/common.h>
 #include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/mesh.h>
@@ -60,6 +64,18 @@ struct USDFFUTILS_API NodeAnimation
 };
 
 /// \ingroup utils_nodes
+/// \brief A custom (non-schema) attribute authored on a node or material prim.
+///
+/// Written as a `custom` attribute with the given type, variability and `value` as its default
+/// value. `value` must hold the C++ type that `typeName` represents.
+struct USDFFUTILS_API CustomAttribute
+{
+    PXR_NS::SdfValueTypeName typeName;
+    PXR_NS::VtValue value;
+    PXR_NS::SdfVariability variability = PXR_NS::SdfVariabilityVarying;
+};
+
+/// \ingroup utils_nodes
 /// \brief A cache for Xform data, including TRS properties, transform matrix, and associated child
 /// caches like other nodes, meshes, cameras, etc. A collection of these will drive how layerWrite
 /// will author Xform prims and its children prims.
@@ -71,6 +87,7 @@ struct USDFFUTILS_API Node
     std::string name;
     std::string displayName;
     bool markedInvisible = false;
+    bool collapseLeafTransformMesh = false;
 
     bool hasTransform = false;
     PXR_NS::GfMatrix4d transform = PXR_NS::GfMatrix4d(1);
@@ -78,6 +95,17 @@ struct USDFFUTILS_API Node
     PXR_NS::GfVec3d translation = PXR_NS::GfVec3d(0.0, 0.0, 0.0);
     PXR_NS::GfQuatf rotation = PXR_NS::GfQuatf(0.0f, 0.0f, 0.0f, 0.0f);
     PXR_NS::GfVec3f scale = PXR_NS::GfVec3f(1.0f, 1.0f, 1.0f);
+    // Optional ops for a pivot-based xform stack, each authored whenever it is set. The full
+    // authored order, from closest to world to closest to the node's local space, is
+    //   translate, translate:pivot, orient | rotateXYZ, transform:shear, scale, transform,
+    //   !invert!translate:pivot
+    // so the pivot pair encloses every op except translate. `rotationXYZ` (degrees) replaces the
+    // orient op and must not be combined with a set `rotation` or with rotation animation. `shear`
+    // holds the (xy, xz, yz) factors of a pure shear; the authored matrix has them at [1][0],
+    // [2][0] and [2][1] (row-vector convention) and is identity otherwise.
+    std::optional<PXR_NS::GfVec3f> pivot;
+    std::optional<PXR_NS::GfVec3f> rotationXYZ;
+    std::optional<PXR_NS::GfVec3d> shear;
     // One NodeAnimation imported per animation track.
     // During the import/export process, tracks are separated.
     // Before converting UsdData to USD, tracks will be joined
@@ -97,6 +125,9 @@ struct USDFFUTILS_API Node
 
     // Pass-through properties, authored verbatim into the node prim's customData metadata.
     PXR_NS::VtDictionary customProperties;
+    // Pass-through attributes, keyed by namespaced attribute name. Entries with an invalid name,
+    // a type mismatch, or a name the writer already authored on the prim are skipped.
+    std::map<std::string, CustomAttribute> customAttributes;
 };
 
 /// \ingroup utils_geometry
@@ -281,7 +312,7 @@ struct USDFFUTILS_API AnimationTrack
     std::string name;
     std::string displayName;
 
-    float minTime = std::numeric_limits<int>::max();
+    float minTime = static_cast<float>(std::numeric_limits<int>::max());
     float maxTime = 0;
     float offsetToJoinedTimeline = 0;
     bool hasTimepoints = false;
@@ -446,6 +477,25 @@ struct USDFFUTILS_API Material
     Input scatteringDistance;
     Input scatteringColor;
     Input scatteringDistanceScale;
+
+    // AdobeStandardMaterial 4.0 inputs with no UsdPreviewSurface or OpenPBR counterpart. They are
+    // written only to the ASM network, value for value, and the ASM reader doesn't populate them.
+    // combineNormalAndHeight and scatter are bool flags and only accept a constant.
+    Input combineNormalAndHeight;
+    Input displacementScale; // ASM heightScale
+    Input displacementLevel; // ASM heightLevel
+    Input emissiveIntensity;
+    Input sheenOpacity;
+    Input dispersion;
+    Input scatter;
+    Input scatteringRedShift;
+    Input scatteringRayleigh;
+    Input clearcoatNormalScale; // ASM coatNormalScale
+    Input volumeThicknessScale;
+
+    // Pass-through attributes, keyed by namespaced attribute name. Entries with an invalid name,
+    // a type mismatch, or a name the writer already authored on the prim are skipped.
+    std::map<std::string, CustomAttribute> customAttributes;
 };
 
 /// @brief OpenPBR material struct
@@ -543,15 +593,18 @@ struct USDFFUTILS_API OpenPbrMaterial
     /// larger than 0.0 the masking will be used. This maps to the alphaCutoff value in GLTF.
     float opacityThreshold = 0.0f;
 
-    // Import of transmission from GLTF can activate the clearcoat lobe to model tinting of
-    // transmission, which ASM doesn't do automatically. If this was activated on import, we do
-    // not want to export clearcoat to GLTF again.
+    // Marks a coat generated from glTF volume surface tint. Export can restore the original
+    // base tint instead of a coat when the generated properties still match the base surface.
     bool clearcoatModelsTransmissionTint = false;
 
     // Since USD doesn't support glTF unlit materials, we convert them on import to emissive. We
     // keep this information, and store it as metadata in the file, so we can convert it back on
     // export
     bool isUnlit = false;
+
+    // Pass-through attributes, keyed by namespaced attribute name. Entries with an invalid name,
+    // a type mismatch, or a name the writer already authored on the prim are skipped.
+    std::map<std::string, CustomAttribute> customAttributes;
 };
 
 /// \ingroup utils_layer

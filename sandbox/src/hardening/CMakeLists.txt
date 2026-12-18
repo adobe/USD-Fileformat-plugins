@@ -3,6 +3,8 @@ add_library(sandboxHardening SHARED)
 usd_plugin_compile_config(sandboxHardening)
 target_compile_definitions(sandboxHardening PRIVATE USDSANDBOX_EXPORTS)
 
+target_sources(sandboxHardening PRIVATE "hardeningEnv.cpp")
+
 if(WIN32)
     target_sources(sandboxHardening PRIVATE "hardeningWin.cpp")
 elseif(APPLE)
@@ -37,12 +39,10 @@ PUBLIC
     usdIpc
 PRIVATE
     usd
+    # hardeningEnv.cpp uses BuildNewPluginPath() from sandboxUtils (utilities.h) on all platforms;
+    # sandboxProfile.cpp (macOS) also uses getExecutableDirectory() from it.
+    sandboxUtils
 )
-
-if(APPLE)
-    # sandboxProfile.cpp uses getExecutableDirectory() from sandboxUtils (utilities.h).
-    target_link_libraries(sandboxHardening PRIVATE sandboxUtils)
-endif()
 
 if(UNIX AND NOT APPLE)
     add_dependencies(sandboxHardening libseccomp)

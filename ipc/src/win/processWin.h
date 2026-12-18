@@ -29,8 +29,7 @@ public:
     ProcessWin();
     ~ProcessWin() override;
 
-    bool Launch(const std::vector<std::string>& commandAndArgs,
-                PosixPreExecHook preExecHook = nullptr) override;
+    bool Launch(const LaunchOptions& options) override;
     bool Wait(int& exitCode) override;
     bool WaitFor(int timeoutMs, int& exitCode) override;
     void Terminate() override;

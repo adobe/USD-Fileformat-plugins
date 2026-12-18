@@ -26,7 +26,8 @@ SbsarAsset::SbsarAsset(const std::string& packagePath, const std::string& packag
 size_t
 SbsarAsset::GetSize() const
 {
-    TF_CODING_ERROR("SbsarAsset::GetSize not implemented");
+    // A procedural SBSAR asset renders lazily through Hio and has no static byte payload, so there
+    // is no size to report. Return 0 without posting an error.
     return 0;
 }
 

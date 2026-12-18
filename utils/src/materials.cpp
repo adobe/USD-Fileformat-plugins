@@ -9,10 +9,13 @@ the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR REPRESENTA
 OF ANY KIND, either express or implied. See the License for the specific language
 governing permissions and limitations under the License.
 */
+#include <cmath>
 #include <fileformatutils/common.h>
 #include <fileformatutils/debugCodes.h>
 #include <fileformatutils/images.h>
 #include <fileformatutils/materials.h>
+#include <pxr/base/gf/math.h>
+#include <pxr/base/gf/vec2d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/pxr.h>
 #include <vector>
@@ -81,6 +84,46 @@ input2key(int imageIndex, int channelIndex)
 // Mirror threshold for Phong-to-PBR roughness conversion
 // Shininess > ~600 produces roughness < 0.08, which should be treated as a perfect mirror
 static constexpr float MIRROR_THRESHOLD = 0.08f;
+
+namespace {
+
+// Maps a texture wrap mode token to the matching resampling wrap mode. Textures repeat unless
+// they specify otherwise.
+ImageWrap
+imageWrapFromToken(const TfToken& wrap)
+{
+    if (wrap == AdobeTokens->clamp) {
+        return ImageWrap::Clamp;
+    }
+    if (wrap == AdobeTokens->mirror) {
+        return ImageWrap::Mirror;
+    }
+    return ImageWrap::Repeat;
+}
+
+// Resamples the image of a texture input to width x height, in place, so that it can be combined
+// pixel by pixel with textures of that size. The input's wrap modes apply at the image edges.
+// Returns false, leaving the image unchanged, on failure.
+bool
+resampleTextureImage(Image& image, int width, int height, const Input& input)
+{
+    Image resampled;
+    if (!imageResample(image,
+                       width,
+                       height,
+                       resampled,
+                       imageWrapFromToken(input.wrapS),
+                       imageWrapFromToken(input.wrapT))) {
+        return false;
+    }
+    image.width = resampled.width;
+    image.height = resampled.height;
+    image.channels = resampled.channels;
+    image.pixels.swap(resampled.pixels);
+    return true;
+}
+
+} // namespace
 
 // Phong to PBR conversion, taken from:
 // https://docs.microsoft.com/en-us/azure/remote-rendering/reference/material-mapping
@@ -270,6 +313,8 @@ bumpToNormal(const Image& bump, Image& normal, float multiplier)
 float
 singleScatterToMultiscatter(float singleScatter, float anisotropy)
 {
+    singleScatter = std::clamp(singleScatter, 0.0f, 1.0f);
+    anisotropy = std::clamp(anisotropy, -0.9999f, 0.9999f);
     float s = std::sqrt((1.0f - singleScatter) / (1.0f - singleScatter * anisotropy));
     return (1.0f - s) * (1.0f - 0.139f * s) / (1.0f + 1.17f * s);
 }
@@ -285,14 +330,15 @@ singleScatterToMultiscatter(const GfVec3f& singleScatter, float anisotropy)
 float
 multiscatterToSingleScatter(float multiscatter, float anisotropy)
 {
-    multiscatter = std::clamp(multiscatter, 0.0f, 0.9999f);
+    multiscatter = std::clamp(multiscatter, 0.0f, 1.0f);
     anisotropy = std::clamp(anisotropy, -0.9999f, 0.9999f);
 
-    const float s = 4.09712f + 4.20863f * multiscatter;
-    const float p = 9.59217f + 41.6808f * multiscatter + 17.7126f * multiscatter * multiscatter;
-    const float singleScatter = 1.0f - (s - std::sqrt(p)) * (s - std::sqrt(p));
-    const float denom = std::max(1.0e-4f, 1.0f - anisotropy * multiscatter * multiscatter);
-    return std::clamp(singleScatter / denom, 0.0f, 1.0f);
+    // Invert the Van de Hulst quadratic, using its stable smaller root.
+    const float b = 1.139f + 1.17f * multiscatter;
+    const float s =
+      2.0f * (1.0f - multiscatter) / (b + std::sqrt(b * b - 4.0f * 0.139f * (1.0f - multiscatter)));
+    const float sSquared = s * s;
+    return std::clamp((1.0f - sSquared) / (1.0f - anisotropy * sSquared), 0.0f, 1.0f);
 }
 
 GfVec3f
@@ -340,14 +386,9 @@ InputTranslator::translateDirectInternal(int imageIdx, Input& out)
         ImageAsset& newAsset = mImagesDst.back();
         newAsset.uri = key;
         newAsset.name = asset.name;
-        if (asset.format == ImageFormatUnknown && imageIdx < (int)mDecodedMap.size() &&
-            mDecodedMap[imageIdx]) {
-            // Intermediate image: decoded pixels exist but no encoded bytes (format is Unknown).
-            // Infer the encode format from the URI extension (e.g. a cache key ending in ".exr"
-            // should stay EXR); fall back to PNG if the extension is absent or unrecognised.
-            const ImageFormat inferredFormat = getFormat(TfStringGetSuffix(asset.uri));
-            newAsset.format =
-              (inferredFormat != ImageFormatUnknown) ? inferredFormat : ImageFormatPng;
+        if (asset.image.empty() && imageIdx < (int)mDecodedMap.size() && mDecodedMap[imageIdx]) {
+            // Intermediate images have a selected format but remain decoded until publication.
+            newAsset.format = asset.format;
             mDecodedImages[imageIdx].write(newAsset);
         } else {
             newAsset.format = asset.format;
@@ -846,39 +887,55 @@ _resolveOutputUVTransform(const std::vector<const Input*>& inputs, Input& out)
     return match;
 }
 
-// Applies an input's UV transform (scale, rotation, translation) to the normalized coordinates
 // Precomputed 2×3 affine matrix for a UV transform.  Built once per input outside the pixel
 // loop so that cos/sin and the constant folding are not repeated per pixel.
 struct UVTransform
 {
-    float a, b, c; // su = a*u + b*v + c
-    float d, e, f; // sv = d*u + e*v + f
+    double a, b, c; // su = a*u + b*v + c
+    double d, e, f; // sv = d*u + e*v + f
     bool isIdentity;
 };
 
 // Build a UVTransform from an Input's uvRotation / uvScale / uvTranslation.
-// Expands the place2d convention (rotate around (0.5,0.5), then scale, then translate) into
-// the equivalent 2×3 matrix so that per-pixel work is just two multiply-adds.
+// Image rows run top to bottom, while the UsdTransform2d tc = t + R(r)·S(s)·st works in USD's
+// lower-left texture space, so (u, v) maps to st = (u, 1 - v) and tc back to (tc.x, 1 - tc.y).
+// The 2×3 matrix folds both flips in so that per-pixel work is just two multiply-adds. It is
+// computed in double; a transform whose coefficients don't fit a float is ignored.
 UVTransform
 _buildUVTransform(const Input& input)
 {
+    const UVTransform identity = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, true };
     if (input.hasDefaultTransform()) {
-        return { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, true };
+        return identity;
     }
-    const float r = input.uvRotation * (static_cast<float>(M_PI) / 180.0f);
-    const float cosR = std::cos(r);
-    const float sinR = std::sin(r);
-    const float sx = input.uvScale[0];
-    const float sy = input.uvScale[1];
-    const float tx = input.uvTranslation[0];
-    const float ty = input.uvTranslation[1];
-    return { cosR * sx, -sinR * sx, 0.5f * sx * (1.0f - cosR + sinR) + tx,
-             sinR * sy, cosR * sy,  0.5f * sy * (1.0f - sinR - cosR) + ty,
-             false };
+    const double r = GfDegreesToRadians(static_cast<double>(input.uvRotation));
+    const double cosR = std::cos(r);
+    const double sinR = std::sin(r);
+    const double sx = input.uvScale[0];
+    const double sy = input.uvScale[1];
+    const double tx = input.uvTranslation[0];
+    const double ty = input.uvTranslation[1];
+    const UVTransform xf = { cosR * sx,  sinR * sy, tx - sinR * sy,
+                             -sinR * sx, cosR * sy, 1.0 - ty - cosR * sy,
+                             false };
+    for (double v : { xf.a, xf.b, xf.c, xf.d, xf.e, xf.f }) {
+        if (!fitsInFloat(v)) {
+            TF_WARN("Ignoring a UV transform that can't be baked: rotation %g, scale (%g, %g), "
+                    "translation (%g, %g)",
+                    input.uvRotation,
+                    sx,
+                    sy,
+                    tx,
+                    ty);
+            return identity;
+        }
+    }
+    return xf;
 }
 
-// (u, v) and returns the resulting source UV, wrapped to [0, 1) with repeat semantics.
-// Call _buildUVTransform once per input outside the pixel loop and pass the result here.
+// Applies a UVTransform to the normalized coordinates (u, v) and returns the resulting source
+// UV, wrapped to [0, 1) with repeat semantics. Call _buildUVTransform once per input outside the
+// pixel loop and pass the result here.
 void
 _applyUVTransform(const UVTransform& xf, float u, float v, float& su, float& sv)
 {
@@ -887,10 +944,10 @@ _applyUVTransform(const UVTransform& xf, float u, float v, float& su, float& sv)
         sv = v;
         return;
     }
-    su = xf.a * u + xf.b * v + xf.c;
-    sv = xf.d * u + xf.e * v + xf.f;
-    su -= std::floor(su);
-    sv -= std::floor(sv);
+    const double tu = xf.a * u + xf.b * v + xf.c;
+    const double tv = xf.d * u + xf.e * v + xf.f;
+    su = static_cast<float>(tu - std::floor(tu));
+    sv = static_cast<float>(tv - std::floor(tv));
 }
 
 // Returns true if all image inputs share the same UV transform. Constant inputs (image < 0)
@@ -943,6 +1000,24 @@ _uvTransformKey(const Input& input)
 //   bufs[i] points to the slot.channels float values that were sampled (or evaluated as a
 //   constant) for slot i.  The function must write exactly outChannels floats to outPixel.
 
+std::string
+_imageOpInputKey(const Input& input, int channels)
+{
+    std::string key = input2key(input.image, input.channel, 0);
+    if (input.image >= 0) {
+        for (int c = 0; c < channels; ++c) {
+            key += TfStringPrintf("_s%.9g_b%.9g", input.scale[c], input.bias[c]);
+        }
+    } else {
+        std::vector<float> values(channels);
+        _getConstantInputValues(input, channels, values.data());
+        for (float value : values) {
+            key += TfStringPrintf("_v%.9g", value);
+        }
+    }
+    return key;
+}
+
 template<typename PixelFn>
 bool
 InputTranslator::_applyImageOp(const std::string& name,
@@ -982,7 +1057,10 @@ InputTranslator::_applyImageOp(const std::string& name,
     for (int s = 0; s < slotCount; ++s) {
         if (s > 0)
             key += "-";
-        key += input2key(slotsVec[s].input->image, slotsVec[s].input->channel, 0);
+        key += _imageOpInputKey(*slotsVec[s].input, slotsVec[s].channels);
+        if (slotsVec[s].linearize && slotsVec[s].input->image >= 0) {
+            key += slotsVec[s].input->colorspace == AdobeTokens->raw ? "_raw" : "_srgb";
+        }
     }
     if (!transformsMatch) {
         for (const auto& slot : slotsVec)
@@ -1002,6 +1080,7 @@ InputTranslator::_applyImageOp(const std::string& name,
             {
                 Image image;
                 UVTransform xf = {};
+                Input sampledInput;
             };
             std::vector<SlotState> state(slotCount);
 
@@ -1014,6 +1093,11 @@ InputTranslator::_applyImageOp(const std::string& name,
                         return false;
                     }
                     state[s].image = img;
+                    state[s].sampledInput = *slotsVec[s].input;
+                    if (slotsVec[s].linearize) {
+                        state[s].sampledInput.scale = kDefaultTexScale;
+                        state[s].sampledInput.bias = kDefaultTexBias;
+                    }
                 }
             }
 
@@ -1025,7 +1109,14 @@ InputTranslator::_applyImageOp(const std::string& name,
                     outH = std::max(outH, state[s].image.height);
                 }
             }
-            outImage.allocate(outW, outH, outChannels);
+            if (!outImage.allocate(outW, outH, outChannels)) {
+                TF_WARN("Failed to allocate image for '%s': width=%d, height=%d, channels=%d",
+                        name.c_str(),
+                        outW,
+                        outH,
+                        outChannels);
+                return false;
+            }
 
             // Build per-slot affine UV transforms once, outside the pixel loop.
             for (int s = 0; s < slotCount; ++s)
@@ -1050,13 +1141,19 @@ InputTranslator::_applyImageOp(const std::string& name,
                     if (slot.input->image >= 0) {
                         _applyUVTransform(state[s].xf, u, v, su, sv);
                         if (!_sampleInputImageBilinear(
-                              *slot.input, state[s].image, su, sv, slot.channels, buf)) {
+                              state[s].sampledInput, state[s].image, su, sv, slot.channels, buf)) {
                             TF_WARN("Failed to sample image for '%s'", name.c_str());
                             return false;
                         }
                         if (slot.linearize) {
-                            for (int c = 0; c < slot.channels; ++c)
-                                buf[c] = srgbToLinear(buf[c]);
+                            for (int c = 0; c < slot.channels; ++c) {
+                                const int component = slot.input->numChannels() == 1 ? 0 : c;
+                                const float value = slot.input->colorspace == AdobeTokens->raw
+                                                      ? buf[c]
+                                                      : srgbToLinear(buf[c]);
+                                buf[c] = value * slot.input->scale[component] +
+                                         slot.input->bias[component];
+                            }
                         }
                     } else {
                         _getConstantInputValues(*slot.input, slot.channels, buf);
@@ -1101,19 +1198,24 @@ InputTranslator::translateProduct(const std::string& name,
         return true;
     }
 
-    return _applyImageOp(name,
-                         "product",
-                         linearize ? "-lin" : "",
-                         { { &in, outChannels, linearize }, { &factor, outChannels, linearize } },
-                         outChannels,
-                         intermediate,
-                         out,
-                         [linearize](float* const* b, float* dst, int ch) {
-                             for (int c = 0; c < ch; ++c) {
-                                 const float val = b[0][c] * b[1][c];
-                                 dst[c] = linearize ? linearToSRGB(val) : val;
-                             }
-                         });
+    const bool result =
+      _applyImageOp(name,
+                    "product",
+                    linearize ? "-lin" : "",
+                    { { &in, outChannels, linearize }, { &factor, outChannels, linearize } },
+                    outChannels,
+                    intermediate,
+                    out,
+                    [linearize](float* const* b, float* dst, int ch) {
+                        for (int c = 0; c < ch; ++c) {
+                            const float val = b[0][c] * b[1][c];
+                            dst[c] = linearize ? linearToSRGB(val) : val;
+                        }
+                    });
+    if (result && linearize) {
+        out.colorspace = AdobeTokens->sRGB;
+    }
+    return result;
 }
 
 bool
@@ -1197,7 +1299,7 @@ InputTranslator::translateLerp(const std::string& name,
 
     // The mask drives blending weight; include it in the transform check so that a mask on a
     // different UV set than in0/in1 also triggers per-input baking.
-    return _applyImageOp(
+    const bool result = _applyImageOp(
       name,
       "lerp",
       linearize ? "-lin" : "",
@@ -1212,6 +1314,198 @@ InputTranslator::translateLerp(const std::string& name,
               dst[c] = linearize ? linearToSRGB(val) : val;
           }
       });
+    if (result && linearize) {
+        out.colorspace = AdobeTokens->sRGB;
+    }
+    return result;
+}
+
+bool
+InputTranslator::translateThinWalledScatterWeights(const std::string& name,
+                                                   const Input& transmission,
+                                                   const Input& scatterStrength,
+                                                   Input& transmissionOut,
+                                                   Input& subsurfaceOut)
+{
+    if (transmission.isEmpty() || scatterStrength.isEmpty()) {
+        return false;
+    }
+    if (transmission.numChannels() != 1 || scatterStrength.numChannels() != 1) {
+        TF_WARN("Thin-walled scatter weights require single-channel inputs");
+        return false;
+    }
+
+    auto computeWeights = [](float transmissionValue,
+                             float scatterStrengthValue,
+                             float* specularTransmission,
+                             float* diffuseTransmission) {
+        const float transmissionClamped = std::clamp(transmissionValue, 0.0f, 1.0f);
+        const float scatterStrengthClamped = std::clamp(scatterStrengthValue, 0.0f, 1.0f);
+        *specularTransmission = transmissionClamped * (1.0f - scatterStrengthClamped);
+
+        const float numerator = transmissionClamped * scatterStrengthClamped;
+        const float denominator = 1.0f - *specularTransmission;
+        *diffuseTransmission = numerator > 0.0f && denominator > 0.0f
+                                 ? std::clamp(numerator / denominator, 0.0f, 1.0f)
+                                 : 0.0f;
+    };
+
+    if (transmission.image < 0 && scatterStrength.image < 0) {
+        float transmissionValue = 0.0f;
+        float scatterStrengthValue = 0.0f;
+        _getConstantInputValues(transmission, 1, &transmissionValue);
+        _getConstantInputValues(scatterStrength, 1, &scatterStrengthValue);
+
+        float specularTransmission = 0.0f;
+        float diffuseTransmission = 0.0f;
+        computeWeights(
+          transmissionValue, scatterStrengthValue, &specularTransmission, &diffuseTransmission);
+        transmissionOut = Input{ VtValue(specularTransmission) };
+        subsurfaceOut = Input{ VtValue(diffuseTransmission) };
+        return true;
+    }
+
+    const std::initializer_list<_ImageOpSlot> slots = { { &transmission, 1, false },
+                                                        { &scatterStrength, 1, false } };
+    const bool transmissionResult = _applyImageOp(
+      name,
+      "scatter-transmission-weight",
+      "",
+      slots,
+      1,
+      false,
+      transmissionOut,
+      [computeWeights](float* const* values, float* output, int) {
+          float diffuseTransmission = 0.0f;
+          computeWeights(values[0][0], values[1][0], &output[0], &diffuseTransmission);
+      });
+    const bool subsurfaceResult = _applyImageOp(
+      name,
+      "scatter-subsurface-weight",
+      "",
+      slots,
+      1,
+      false,
+      subsurfaceOut,
+      [computeWeights](float* const* values, float* output, int) {
+          float specularTransmission = 0.0f;
+          computeWeights(values[0][0], values[1][0], &specularTransmission, &output[0]);
+      });
+    return transmissionResult && subsurfaceResult;
+}
+
+bool
+InputTranslator::translateTransmissionFraction(const std::string& name,
+                                               const Input& transmissionWeight,
+                                               const Input& subsurfaceWeight,
+                                               Input& out)
+{
+    const Input zero{ VtValue(0.0f) };
+    const Input& transmission = transmissionWeight.isEmpty() ? zero : transmissionWeight;
+    const Input& subsurface = subsurfaceWeight.isEmpty() ? zero : subsurfaceWeight;
+    if (transmission.numChannels() != 1 || subsurface.numChannels() != 1) {
+        TF_WARN("translateTransmissionFraction requires single-channel inputs");
+        return false;
+    }
+
+    auto computeFraction = [](float t, float s) {
+        const float tc = std::clamp(t, 0.0f, 1.0f);
+        const float sc = std::clamp(s, 0.0f, 1.0f);
+        const float combined = tc + sc - tc * sc;
+        return combined > 0.0f ? std::clamp(tc / combined, 0.0f, 1.0f) : 1.0f;
+    };
+
+    float subsurfaceValue = 0.0f;
+    if (subsurface.image < 0 && getInputValue(subsurface, &subsurfaceValue) &&
+        subsurfaceValue <= 0.0f) {
+        out = Input{ VtValue(1.0f) };
+        return true;
+    }
+
+    if (transmission.image < 0 && subsurface.image < 0) {
+        float t = 0.0f;
+        float s = 0.0f;
+        _getConstantInputValues(transmission, 1, &t);
+        _getConstantInputValues(subsurface, 1, &s);
+        out = Input{ VtValue(computeFraction(t, s)) };
+        return true;
+    }
+
+    const std::initializer_list<_ImageOpSlot> slots = { { &transmission, 1, false },
+                                                        { &subsurface, 1, false } };
+    return _applyImageOp(name,
+                         "transmission-fraction",
+                         "",
+                         slots,
+                         1,
+                         /*intermediate=*/true,
+                         out,
+                         [computeFraction](float* const* values, float* output, int) {
+                             output[0] = computeFraction(values[0][0], values[1][0]);
+                         });
+}
+
+bool
+InputTranslator::translateColorAlpha(const std::string& name,
+                                     const Input& color,
+                                     const Input& alpha,
+                                     Input& out,
+                                     bool intermediate)
+{
+    if (color.isEmpty() || alpha.isEmpty() || alpha.numChannels() != 1) {
+        TF_WARN("translateColorAlpha requires a color and a scalar alpha input");
+        return false;
+    }
+    float colorValue[3], alphaValue;
+    if (color.image < 0 && alpha.image < 0) {
+        _getConstantInputValues(color, 3, colorValue);
+        _getConstantInputValues(alpha, 1, &alphaValue);
+        out = Input{ VtValue(GfVec4f(
+          colorValue[0], colorValue[1], colorValue[2], std::clamp(alphaValue, 0.0f, 1.0f))) };
+        return true;
+    }
+    Input colorSamples = color;
+    Input alphaSamples = alpha;
+    GfVec4f factors(1.0f);
+    if (color.image < 0) {
+        _getConstantInputValues(color, 3, colorValue);
+        colorSamples = Input{ VtValue(GfVec3f(1.0f)) };
+        for (int c = 0; c < 3; ++c) {
+            factors[c] = colorValue[c];
+        }
+    } else if (color.bias == kDefaultTexBias) {
+        for (int c = 0; c < 3; ++c) {
+            factors[c] = color.scale[c];
+        }
+        colorSamples.scale = kDefaultTexScale;
+    }
+    if (alpha.image < 0) {
+        _getConstantInputValues(alpha, 1, &alphaValue);
+        alphaSamples = Input{ VtValue(1.0f) };
+        factors[3] = std::clamp(alphaValue, 0.0f, 1.0f);
+    } else if (alpha.bias == kDefaultTexBias) {
+        factors[3] = alpha.scale[0];
+        alphaSamples.scale = kDefaultTexScale;
+    }
+    const bool linearizeColor = color.colorspace != AdobeTokens->raw;
+    if (!_applyImageOp(name,
+                       "color-alpha",
+                       linearizeColor ? "-srgb" : "-raw",
+                       { { &colorSamples, 3, linearizeColor }, { &alphaSamples, 1, false } },
+                       4,
+                       intermediate,
+                       out,
+                       [](float* const* values, float* output, int) {
+                           for (int c = 0; c < 3; ++c) {
+                               output[c] = linearToSRGB(values[0][c]);
+                           }
+                           output[3] = std::clamp(values[1][0], 0.0f, 1.0f);
+                       })) {
+        return false;
+    }
+    out.scale = factors;
+    out.colorspace = AdobeTokens->sRGB;
+    return true;
 }
 
 // TODO: complete testing of translateAffine on images
@@ -1412,6 +1706,19 @@ InputTranslator::translatePhong2PBR(const Input& diffuseIn,
                 bool shininessEmpty = shininess.pixels.empty();
                 bool specularSize = width != specular.width || height != specular.height;
                 bool shininessSize = width != shininess.width || height != shininess.height;
+
+                // Maps of a different size are resampled to the common size, so that they can be
+                // combined pixel by pixel. They are only replaced by a constant if that fails.
+                if (!specularEmpty && specularSize &&
+                    resampleTextureImage(specular, width, height, specularIn)) {
+                    TF_DEBUG_MSG(FILE_FORMAT_UTIL, "Resampled specular component\n");
+                    specularSize = false;
+                }
+                if (!shininessEmpty && shininessSize &&
+                    resampleTextureImage(shininess, width, height, glosinessIn)) {
+                    TF_DEBUG_MSG(FILE_FORMAT_UTIL, "Resampled shininess component\n");
+                    shininessSize = false;
+                }
 
                 // If non-empty, diffuse cannot possibly have invalid dimensions,
                 // since in that case diffuse dictated the dimensions
@@ -1667,19 +1974,21 @@ InputTranslator::translateMultiscatterToSingleScatter(const std::string& name,
                                                       bool intermediate)
 {
     out = in;
-    if (intermediate) {
-        return true;
-    }
-
     if (in.image >= 0) {
         // The scale components represent the multiscatterColorFactor (per-channel tint).
         // Because the multiscatter→single-scatter conversion is nonlinear, the factor must be
         // applied per-texel before the conversion rather than carried along as metadata.
         // Include the scale in the cache key so that different factors produce distinct images.
-        std::string key =
-          name + "-" + input2key(in.image, in.channel, 0) + "-singlescatter-" +
-          TfStringPrintf("%.4f-%.4f-%.4f-%.4f", in.scale[0], in.scale[1], in.scale[2], anisotropy) +
-          ".png";
+        std::string key = name + "-" + input2key(in.image, in.channel, 0) + "-singlescatter-" +
+                          TfStringPrintf("%.9g-%.9g-%.9g-%.9g-%.9g-%.9g-%.9g",
+                                         in.scale[0],
+                                         in.scale[1],
+                                         in.scale[2],
+                                         in.bias[0],
+                                         in.bias[1],
+                                         in.bias[2],
+                                         anisotropy) +
+                          ".png";
         int texture = -1;
         const auto it = mCache.find(key);
         if (it != mCache.end()) {
@@ -1698,41 +2007,47 @@ InputTranslator::translateMultiscatterToSingleScatter(const std::string& name,
                 for (int i = 0; i < pixelCount; ++i) {
                     const int inIdx = i * inImage.channels;
                     const int outIdx = i * outputChannels;
-                    // Apply the multiscatterColorFactor to each channel before converting to
-                    // single-scatter albedo.  Clamp to [0,1] since the formula requires it.
+                    // The decoded pixels are sRGB-encoded (multiscatterColorTexture is a color
+                    // input). Linearize before applying the (linear) multiscatterColorFactor and
+                    // running the Van de Hulst formula, then re-encode the result to sRGB since
+                    // the output is stored as a color texture as well.
                     const float rawR = inImage.pixels[inIdx + 0];
                     const float rawG = inImage.channels >= 3 ? inImage.pixels[inIdx + 1] : rawR;
                     const float rawB = inImage.channels >= 3 ? inImage.pixels[inIdx + 2] : rawR;
-                    const float r = std::clamp(rawR * in.scale[0], 0.0f, 1.0f);
-                    const float g = std::clamp(rawG * in.scale[1], 0.0f, 1.0f);
-                    const float b = std::clamp(rawB * in.scale[2], 0.0f, 1.0f);
-                    outImage.pixels[outIdx + 0] = multiscatterToSingleScatter(r, anisotropy);
-                    outImage.pixels[outIdx + 1] = multiscatterToSingleScatter(g, anisotropy);
-                    outImage.pixels[outIdx + 2] = multiscatterToSingleScatter(b, anisotropy);
+                    const float r = srgbToLinear(rawR) * in.scale[0] + in.bias[0];
+                    const float g = srgbToLinear(rawG) * in.scale[1] + in.bias[1];
+                    const float b = srgbToLinear(rawB) * in.scale[2] + in.bias[2];
+                    outImage.pixels[outIdx + 0] =
+                      linearToSRGB(multiscatterToSingleScatter(r, anisotropy));
+                    outImage.pixels[outIdx + 1] =
+                      linearToSRGB(multiscatterToSingleScatter(g, anisotropy));
+                    outImage.pixels[outIdx + 2] =
+                      linearToSRGB(multiscatterToSingleScatter(b, anisotropy));
                     if (outputChannels == 4) {
                         outImage.pixels[outIdx + 3] =
                           inImage.channels >= 4 ? inImage.pixels[inIdx + 3] : 1.0f;
                     }
                 }
             }
-            texture = addImage(std::move(outImage), key, key, ImageFormatPng, false);
+            texture = addImage(std::move(outImage), key, key, ImageFormatPng, intermediate);
             mCache[key] = texture;
         }
         out.image = texture;
         // The factor has been consumed into the pixel values; reset to default (white) so
         // it is not re-emitted as a separate multiscatterColorFactor on export.
         out.scale = GfVec4f(1.0f);
+        out.bias = GfVec4f(0.0f);
+        out.colorspace = AdobeTokens->sRGB;
         return true;
     }
 
-    if (in.value.IsHolding<float>()) {
-        out.value = multiscatterToSingleScatter(in.value.UncheckedGet<float>(), anisotropy);
+    float scalar;
+    GfVec3f color;
+    if (getInputValue(in, &scalar)) {
+        out = Input{ VtValue(multiscatterToSingleScatter(scalar, anisotropy)) };
         return true;
-    } else if (in.value.IsHolding<GfVec3f>()) {
-        const GfVec3f multiscatter = in.value.UncheckedGet<GfVec3f>();
-        out.value = GfVec3f(multiscatterToSingleScatter(multiscatter[0], anisotropy),
-                            multiscatterToSingleScatter(multiscatter[1], anisotropy),
-                            multiscatterToSingleScatter(multiscatter[2], anisotropy));
+    } else if (getInputValue(in, &color)) {
+        out = Input{ VtValue(multiscatterToSingleScatter(color, anisotropy)) };
         return true;
     }
 
@@ -1747,19 +2062,21 @@ InputTranslator::translateSingleScatterToMultiscatter(const std::string& name,
                                                       bool intermediate)
 {
     out = in;
-    if (intermediate) {
-        return true;
-    }
-
     if (in.image >= 0) {
         // The scale components represent the single-scatter albedo factor.  Because the
         // single-scatter→multiscatter conversion is nonlinear, the factor must be applied
         // per-texel before the conversion rather than carried along as metadata.
         // Include the scale in the cache key so that different factors produce distinct images.
-        std::string key =
-          name + "-" + input2key(in.image, in.channel, 0) + "-multiscatter-" +
-          TfStringPrintf("%.4f-%.4f-%.4f-%.4f", in.scale[0], in.scale[1], in.scale[2], anisotropy) +
-          ".png";
+        std::string key = name + "-" + input2key(in.image, in.channel, 0) + "-multiscatter-" +
+                          TfStringPrintf("%.9g-%.9g-%.9g-%.9g-%.9g-%.9g-%.9g",
+                                         in.scale[0],
+                                         in.scale[1],
+                                         in.scale[2],
+                                         in.bias[0],
+                                         in.bias[1],
+                                         in.bias[2],
+                                         anisotropy) +
+                          (in.colorspace == AdobeTokens->raw ? "-raw" : "-srgb") + ".png";
         int texture = -1;
         const auto it = mCache.find(key);
         if (it != mCache.end()) {
@@ -1778,51 +2095,52 @@ InputTranslator::translateSingleScatterToMultiscatter(const std::string& name,
                 for (int i = 0; i < pixelCount; ++i) {
                     const int inIdx = i * inImage.channels;
                     const int outIdx = i * outputChannels;
-                    // Apply the single-scatter factor to each channel before converting to
-                    // multiscatter albedo.  Clamp to [0,1] since the formula requires it.
+                    // Raw OpenPBR textures are already linear. Decode only sRGB inputs before
+                    // applying the factor and conversion; the output is always sRGB-encoded.
                     const float rawR = inImage.pixels[inIdx + 0];
                     const float rawG = inImage.channels >= 3 ? inImage.pixels[inIdx + 1] : rawR;
                     const float rawB = inImage.channels >= 3 ? inImage.pixels[inIdx + 2] : rawR;
-                    const float r = std::clamp(rawR * in.scale[0], 0.0f, 1.0f);
-                    const float g = std::clamp(rawG * in.scale[1], 0.0f, 1.0f);
-                    const float b = std::clamp(rawB * in.scale[2], 0.0f, 1.0f);
-                    outImage.pixels[outIdx + 0] = singleScatterToMultiscatter(r, anisotropy);
-                    outImage.pixels[outIdx + 1] = singleScatterToMultiscatter(g, anisotropy);
-                    outImage.pixels[outIdx + 2] = singleScatterToMultiscatter(b, anisotropy);
+                    const auto linear = [&in](float value) {
+                        return in.colorspace == AdobeTokens->raw ? value : srgbToLinear(value);
+                    };
+                    const float r = std::clamp(linear(rawR) * in.scale[0] + in.bias[0], 0.0f, 1.0f);
+                    const float g = std::clamp(linear(rawG) * in.scale[1] + in.bias[1], 0.0f, 1.0f);
+                    const float b = std::clamp(linear(rawB) * in.scale[2] + in.bias[2], 0.0f, 1.0f);
+                    outImage.pixels[outIdx + 0] =
+                      linearToSRGB(singleScatterToMultiscatter(r, anisotropy));
+                    outImage.pixels[outIdx + 1] =
+                      linearToSRGB(singleScatterToMultiscatter(g, anisotropy));
+                    outImage.pixels[outIdx + 2] =
+                      linearToSRGB(singleScatterToMultiscatter(b, anisotropy));
                     if (outputChannels == 4) {
                         outImage.pixels[outIdx + 3] =
                           inImage.channels >= 4 ? inImage.pixels[inIdx + 3] : 1.0f;
                     }
                 }
             }
-            // Before adding an intermediate image to mImagesSrc, ensure mDecodedImages is
-            // sized to match so the new entry lands at the correct index.
-            while (mDecodedImages.size() < mImagesSrc.size()) {
-                mDecodedImages.push_back(Image());
-                mDecodedMap.push_back(false);
-            }
-            // Store as intermediate (mImagesSrc) so that the caller's translateDirect step
-            // correctly encodes and references this image via translateDirectInternal.
-            // Using intermediate=false would put it in mImagesDst with an index that
-            // translateDirect would then misinterpret as a mImagesSrc index.
-            texture = addImage(std::move(outImage), key, key, ImageFormatPng, true);
+            texture = addImage(std::move(outImage), key, key, ImageFormatPng, intermediate);
             mCache[key] = texture;
         }
         out.image = texture;
         // The factor has been consumed into the pixel values; reset to default (white) so
         // it is not re-emitted as a separate multiscatterColorFactor on export.
         out.scale = GfVec4f(1.0f);
+        out.bias = GfVec4f(0.0f);
+        out.colorspace = AdobeTokens->sRGB;
         return true;
     }
 
-    if (in.value.IsHolding<float>()) {
-        out.value = singleScatterToMultiscatter(in.value.UncheckedGet<float>(), anisotropy);
+    float scalar;
+    GfVec3f color;
+    if (getInputValue(in, &scalar)) {
+        out =
+          Input{ VtValue(singleScatterToMultiscatter(std::clamp(scalar, 0.0f, 1.0f), anisotropy)) };
         return true;
-    } else if (in.value.IsHolding<GfVec3f>()) {
-        const GfVec3f singleScatter = in.value.UncheckedGet<GfVec3f>();
-        out.value = GfVec3f(singleScatterToMultiscatter(singleScatter[0], anisotropy),
-                            singleScatterToMultiscatter(singleScatter[1], anisotropy),
-                            singleScatterToMultiscatter(singleScatter[2], anisotropy));
+    } else if (getInputValue(in, &color)) {
+        out = Input{ VtValue(
+          GfVec3f(singleScatterToMultiscatter(std::clamp(color[0], 0.0f, 1.0f), anisotropy),
+                  singleScatterToMultiscatter(std::clamp(color[1], 0.0f, 1.0f), anisotropy),
+                  singleScatterToMultiscatter(std::clamp(color[2], 0.0f, 1.0f), anisotropy))) };
         return true;
     }
 
@@ -1886,26 +2204,53 @@ InputTranslator::translateMix(const std::string& name,
                 mImagesDst.push_back(ImageAsset());
                 if (mExportImages) {
                     ImageAsset& newImage = mImagesDst.back();
+                    const Input* inputs[4] = { &in0, &in1, &in2, &in3 };
+                    const int images[4] = { im0, im1, im2, im3 };
+                    const int channels[4] = { ch0, ch1, ch2, ch3 };
+
+                    // The mixed image has the size of the largest source image, and smaller
+                    // sources are resampled to it, so that every channel can be copied pixel by
+                    // pixel
+                    int width = 0;
+                    int height = 0;
+                    for (int c = 0; c < 4; ++c) {
+                        if (images[c] == -1 || channels[c] == -1) {
+                            continue;
+                        }
+                        auto [imageValid, imageSrc] = getDecodedImage(images[c]);
+                        GUARD(imageValid, "Invalid source image for channel %d", c);
+                        width = std::max(width, imageSrc.width);
+                        height = std::max(height, imageSrc.height);
+                    }
                     Image mixed;
-                    auto copyChannel = [&](int image, int channelSrc, int channelDst) -> bool {
-                        if (image == -1 || channelSrc == -1) {
-                            return true;
+                    GUARD(mixed.allocate(width, height, 4), "Invalid mixed image size");
+                    mixed.set(val0, val1, val2, val3);
+                    for (int c = 0; c < 4; ++c) {
+                        if (images[c] == -1 || channels[c] == -1) {
+                            continue;
                         }
-                        auto [imageValid, imageSrc] = getDecodedImage(image);
-                        if (!imageValid) {
-                            return false;
+                        auto [imageValid, imageSrc] = getDecodedImage(images[c]);
+                        const Image* source = &imageSrc;
+                        Image resampled;
+                        if (imageSrc.width != width || imageSrc.height != height) {
+                            GUARD(imageResample(imageSrc,
+                                                width,
+                                                height,
+                                                resampled,
+                                                imageWrapFromToken(inputs[c]->wrapS),
+                                                imageWrapFromToken(inputs[c]->wrapT)),
+                                  "Failed to resample source image for channel %d",
+                                  c);
+                            source = &resampled;
                         }
-                        if (mixed.pixels.empty()) {
-                            mixed.allocate(imageSrc.width, imageSrc.height, 4);
-                            mixed.set(val0, val1, val2, val3);
+                        if (!mixed.copyChannel(*source, channels[c], c)) {
+                            TF_WARN("Source image for channel %d of %s has no channel %d, using "
+                                    "a constant instead",
+                                    c,
+                                    key.c_str(),
+                                    channels[c]);
                         }
-                        mixed.copyChannel(imageSrc, channelSrc, channelDst);
-                        return true;
-                    };
-                    GUARD(copyChannel(im0, ch0, 0), "Invalid source image for channel 0");
-                    GUARD(copyChannel(im1, ch1, 1), "Invalid source image for channel 1");
-                    GUARD(copyChannel(im2, ch2, 2), "Invalid source image for channel 2");
-                    GUARD(copyChannel(im3, ch3, 3), "Invalid source image for channel 3");
+                    }
                     newImage.uri = key + ".png";
                     newImage.name = key;
                     // We need to set the format before we can write to it
@@ -2065,6 +2410,12 @@ InputTranslator::addImage(Image&& image,
                           ImageFormat format,
                           bool intermediate)
 {
+    if (format == ImageFormatUnknown) {
+        format = getFormat(TfStringGetSuffix(assetUri));
+        if (format == ImageFormatUnknown) {
+            format = ImageFormatPng;
+        }
+    }
     if (intermediate) {
         // Store the image directly as decoded, so that we can retrieve it immediately
         mDecodedImages.push_back(std::move(image));
@@ -2074,11 +2425,12 @@ InputTranslator::addImage(Image&& image,
         // intermediate image.
         int texture = mImagesSrc.size();
         mImagesSrc.push_back(ImageAsset());
-        // Store the name for debugging purposes. This asset is never loaded from or written to
-        // disk, since it's intermediate. Also, the encoded format is still ImageFormatUnknown
+        // Keep the unique URI and its extension for cache lookup and eventual direct export.
+        // Select the eventual encoding format without encoding the intermediate pixels.
         ImageAsset& imageAsset = mImagesSrc.back();
         imageAsset.name = assetName;
-        imageAsset.uri = assetName;
+        imageAsset.uri = assetUri;
+        imageAsset.format = format;
         return texture;
     } else {
         ImageAsset imageAsset;
@@ -2100,4 +2452,40 @@ InputTranslator::addImage(ImageAsset&& image)
     return texture;
 }
 
+bool
+decomposeUvTransform(const GfMatrix2d& linear, UvTransformDecomposition& out)
+{
+    for (int i = 0; i < 2; ++i) {
+        if (!std::isfinite(linear[i][0]) || !std::isfinite(linear[i][1])) {
+            return false;
+        }
+    }
+    const GfVec2d c0(linear[0][0], linear[1][0]);
+    const GfVec2d c1(linear[0][1], linear[1][1]);
+    const double c0Length = c0.GetLength();
+    double rotation = 0.0;
+    double sx = 0.0;
+    double sy = 0.0;
+    double shear = 0.0;
+    if (c0Length > 1e-12) {
+        rotation = std::atan2(c0[1], c0[0]);
+        sx = c0Length;
+        sy = (c0[0] * c1[1] - c0[1] * c1[0]) / c0Length;
+        shear = GfDot(c0, c1) / c0Length;
+    } else {
+        // With no X extent, the second column alone defines the rotation: c1 = sy·(-sin r, cos r)
+        sy = c1.GetLength();
+        if (sy > 0.0) {
+            rotation = std::atan2(-c1[0], c1[1]);
+        }
+    }
+    if (!fitsInFloat(sx) || !fitsInFloat(sy) || !fitsInFloat(shear)) {
+        return false;
+    }
+    out.rotation = static_cast<float>(GfRadiansToDegrees(rotation));
+    out.scale = GfVec2f(static_cast<float>(sx), static_cast<float>(sy));
+    out.shear = static_cast<float>(shear);
+    out.shearDropped = std::abs(shear) > 1e-4 * std::abs(sy);
+    return true;
+}
 }

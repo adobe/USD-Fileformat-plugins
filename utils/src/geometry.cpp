@@ -24,7 +24,7 @@ checkIndexRange(const VtIntArray& indices,
                 int& foundMinValue,
                 int& foundMaxValue,
                 std::vector<size_t>& invalidIndices,
-                size_t* indexSumOut = nullptr)
+                size_t* indexSumOut)
 {
     invalidIndices.clear();
     foundMinValue = std::numeric_limits<int>::max();
@@ -490,12 +490,30 @@ template<typename T>
 void
 expandIndexedValues(const VtIntArray& indices, VtArray<T>& values, int componentsPerElement)
 {
+    if (values.empty() || componentsPerElement <= 0) {
+        return;
+    }
     VtArray<T> temp = std::move(values);
-    unsigned int size = indices.size();
-    values.resize(size * componentsPerElement);
-    for (unsigned int i = 0; i < size; i++) {
+    const size_t size = indices.size();
+    // Each index addresses one element spanning componentsPerElement entries, so a valid index
+    // must stay within the number of complete elements the source holds. The indices come from a
+    // file and are otherwise dereferenced unchecked.
+    const size_t elementCount = temp.size() / static_cast<size_t>(componentsPerElement);
+    values.resize(size * static_cast<size_t>(componentsPerElement));
+    if (elementCount == 0) {
+        // Source holds fewer than componentsPerElement entries: there is no complete element to
+        // copy. Leave the resized output default-initialized rather than reading past temp.
+        return;
+    }
+    for (size_t i = 0; i < size; i++) {
+        int index = indices[i];
+        if (index < 0 || static_cast<size_t>(index) >= elementCount) {
+            // set invalid indices to 0, matching the bounds-checked 2-arg overload
+            index = 0;
+        }
         for (int j = 0; j < componentsPerElement; j++) {
-            values[i * componentsPerElement + j] = temp[indices[i] * componentsPerElement + j];
+            values[i * static_cast<size_t>(componentsPerElement) + j] =
+              temp[static_cast<size_t>(index) * static_cast<size_t>(componentsPerElement) + j];
         }
     }
 }
@@ -517,7 +535,10 @@ fanTriangulate(const VtIntArray& srcFaceVertexCounts,
     int oldMeshTriangleCount = 0;
     int oldMeshQuadCount = 0;
     int oldMeshNgonCount = 0;
-    int totalTriangleCount = 0;
+    // Accumulate the triangle and face-vertex counts in size_t: the values are file-controlled
+    // and a signed int accumulator can overflow into a small/negative resize below.
+    size_t totalTriangleCount = 0;
+    size_t totalFaceVertexCount = 0;
     for (size_t i = 0; i < srcFaceVertexCounts.size(); ++i) {
         int numFaceVertices = srcFaceVertexCounts[i];
         if (numFaceVertices < 3) {
@@ -528,7 +549,8 @@ fanTriangulate(const VtIntArray& srcFaceVertexCounts,
               i);
             return false;
         }
-        totalTriangleCount += numFaceVertices - 2;
+        totalFaceVertexCount += static_cast<size_t>(numFaceVertices);
+        totalTriangleCount += static_cast<size_t>(numFaceVertices - 2);
         if (numFaceVertices == 3) {
             ++oldMeshTriangleCount;
         } else if (numFaceVertices == 4) {
@@ -544,25 +566,40 @@ fanTriangulate(const VtIntArray& srcFaceVertexCounts,
                  oldMeshQuadCount,
                  oldMeshNgonCount);
 
+    // The face vertex counts must describe exactly as many concatenated vertex indices as the
+    // indices array provides. A crafted mesh where they disagree would make the per-face walk
+    // below read past the end of srcFaceVertexIndices.
+    if (totalFaceVertexCount != srcFaceVertexIndices.size()) {
+        TF_WARN(FILE_FORMAT_UTIL,
+                "fanTriangulate failed- face vertex counts sum (%zu) does not match face vertex "
+                "indices size (%zu)",
+                totalFaceVertexCount,
+                srcFaceVertexIndices.size());
+        return false;
+    }
+
     // Allocate space for the new counts and indices
     reverseFaceIndex.resize(totalTriangleCount);
     reverseFaceIndexIndex.resize(totalTriangleCount * 3);
     dstFaceVertexCounts.resize(totalTriangleCount);
     dstFaceVertexIndices.resize(totalTriangleCount * 3);
 
-    // Compute the new face vertex indices
-    int srcFaceVertexOffset = 0;
-    int dstFaceOffset = 0;
-    int dstFaceVertexOffset = 0;
+    // Compute the new face vertex indices. These offsets walk the file-controlled index/output
+    // arrays, whose sizes were accumulated in size_t above; keeping the running offsets int would
+    // overflow (and index negatively) once a mesh has more than ~INT_MAX/3 face vertices, so they
+    // are size_t to line up with the accumulators and the array sizes they index.
+    size_t srcFaceVertexOffset = 0;
+    size_t dstFaceOffset = 0;
+    size_t dstFaceVertexOffset = 0;
     size_t numFaces = srcFaceVertexCounts.size();
     for (size_t i = 0; i < numFaces; ++i) {
         int numFaceVertices = srcFaceVertexCounts[i];
         int numFaceTriangles = numFaceVertices - 2;
         // The center of the fan is the first vertex of the original face
-        int centerVertexOffset = srcFaceVertexOffset;
+        size_t centerVertexOffset = srcFaceVertexOffset;
         int centerVertex = srcFaceVertexIndices[centerVertexOffset];
         // The border vertex is the first additional vertex for the next triangle
-        int borderVertexOffset = srcFaceVertexOffset + 1;
+        size_t borderVertexOffset = srcFaceVertexOffset + 1;
         int borderVertex = srcFaceVertexIndices[borderVertexOffset];
 
         for (int j = 0; j < numFaceTriangles; ++j) {
@@ -1136,7 +1173,11 @@ forceVertexInterpolation(Mesh& mesh)
 }
 
 // Given the topology of a complete mesh and a subset of face indices into that mesh, compute the
-// corresponding face vertex indices
+// corresponding face vertex indices. Out-of-range (negative or >= face count) subset face indices
+// are skipped, duplicate indices are deduped, and faces with a negative face vertex count are
+// skipped, so the output may be shorter than a 1:1 mapping of the input subset. Skips are collapsed
+// into one aggregate TF_WARN per category (rather than one per file-controlled entry). No error is
+// returned (only warnings are emitted).
 void
 computeFaceVertexIndicesForSubset(const VtIntArray& faceVertexCounts,
                                   const VtIntArray& faceVertexIndices,
@@ -1144,23 +1185,82 @@ computeFaceVertexIndicesForSubset(const VtIntArray& faceVertexCounts,
                                   VtIntArray& subsetFaceVertexIndices)
 {
     std::vector<bool> facesMask(faceVertexCounts.size(), false);
-    int totalSubsetIndicesCount = 0;
+    size_t totalSubsetIndicesCount = 0;
+    // Collapse the per-entry warnings into one aggregate warning per category: a crafted subset
+    // (every entry out of range, or every referenced face carrying a negative count) would
+    // otherwise emit one TF_WARN per file-controlled entry and flood stderr. Track how many were
+    // skipped and remember the first offending example to name in the aggregate message.
+    size_t outOfRangeCount = 0;
+    int firstOutOfRangeFaceIndex = 0;
+    size_t negativeCountCount = 0;
+    int firstNegativeCountFaceIndex = 0;
+    int firstNegativeCountValue = 0;
     for (size_t i = 0; i < subsetFaceIndices.size(); i++) {
         int faceIndex = subsetFaceIndices[i];
+        // A crafted UsdGeomSubset can reference face indices outside the mesh's face range (or
+        // negative); indexing facesMask/faceVertexCounts with them is an out-of-bounds read/write.
+        // Skip such indices rather than trusting the subset. Also dedupe repeated indices so the
+        // pre-counted total matches what the second loop actually writes.
+        if (faceIndex < 0 || static_cast<size_t>(faceIndex) >= faceVertexCounts.size()) {
+            if (outOfRangeCount++ == 0) {
+                firstOutOfRangeFaceIndex = faceIndex;
+            }
+            continue;
+        }
+        if (facesMask[faceIndex]) {
+            continue;
+        }
+        // faceVertexCounts is file-controlled: a negative count would wrap the size_t accumulator
+        // into a huge value on the implicit conversion below, over-sizing the resize. Skip such
+        // faces (and don't mark them) so the pre-count stays consistent with the second loop, which
+        // only writes masked faces. Accumulate in size_t to match the fanTriangulate hardening.
+        int faceVertexCount = faceVertexCounts[faceIndex];
+        if (faceVertexCount < 0) {
+            if (negativeCountCount++ == 0) {
+                firstNegativeCountFaceIndex = faceIndex;
+                firstNegativeCountValue = faceVertexCount;
+            }
+            continue;
+        }
         facesMask[faceIndex] = true;
-        totalSubsetIndicesCount += faceVertexCounts[faceIndex];
+        totalSubsetIndicesCount += static_cast<size_t>(faceVertexCount);
+    }
+    if (outOfRangeCount > 0) {
+        TF_WARN("Skipped %zu out-of-range subset face index(es) (mesh has %zu faces); first was %d",
+                outOfRangeCount,
+                faceVertexCounts.size(),
+                firstOutOfRangeFaceIndex);
+    }
+    if (negativeCountCount > 0) {
+        TF_WARN("Skipped %zu subset face index(es) with a negative face vertex count; "
+                "first was index %d (count %d)",
+                negativeCountCount,
+                firstNegativeCountFaceIndex,
+                firstNegativeCountValue);
     }
     subsetFaceVertexIndices.resize(totalSubsetIndicesCount);
     size_t q = 0, k = 0;
     for (size_t i = 0; i < faceVertexCounts.size(); i++) {
         int numFaceVertices = faceVertexCounts[i];
+        // A negative count was skipped (never masked) in the pass above; skip it here too so the
+        // running offset q is not advanced by a negative amount (which would wrap the size_t and
+        // misread later faces). Bound each read against faceVertexIndices as well: a subset whose
+        // counts imply more face vertices than the mesh provides must not read past the end.
+        if (numFaceVertices < 0) {
+            continue;
+        }
         if (facesMask[i]) {
-            for (int j = 0; j < numFaceVertices; j++) {
+            for (int j = 0; j < numFaceVertices && (q + j) < faceVertexIndices.size(); j++) {
                 subsetFaceVertexIndices[k++] = faceVertexIndices[q + j];
             }
         }
-        q += numFaceVertices;
+        q += static_cast<size_t>(numFaceVertices);
     }
+    // The bounds-checked copy above can stop before filling the preallocated output when the subset
+    // counts imply more face vertices than faceVertexIndices actually provides. Shrink to the
+    // number of indices actually written (k) so the result carries no trailing default-initialized
+    // zeros, which would otherwise read as phantom references to vertex 0.
+    subsetFaceVertexIndices.resize(k);
 }
 
 /// \fn Transform a mesh with a model matrix.

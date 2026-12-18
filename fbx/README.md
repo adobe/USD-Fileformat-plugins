@@ -56,6 +56,8 @@
 
 - Only point, directional, and spot lights are imported. Other light types are ignored.
 
+- The FBX SDK documentation doesn't define how a texture's `Translation`, `Rotation` and `Scaling` combine. The plugin follows Autodesk Maya's interpretation (verified with Maya 2027): rotation is applied to the mesh UV first, then scaling, then translation, `tc = T + S·R·uv`, rotating counter-clockwise in degrees. Other applications may interpret these properties differently. `UsdTransform2d` applies scale before rotation, so a non-uniform scale combined with a rotation that isn't a multiple of 90 degrees converts to the nearest `UsdTransform2d` and loses its shear, on import and export. Texture pivots and the `ModelUVTranslation` and `ModelUVScaling` properties are ignored. See [UV transform conventions](../utils/README.md#uv-transform-conventions).
+
 **Export:**
 
 
