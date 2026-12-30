@@ -33,6 +33,7 @@ governing permissions and limitations under the License.
 #include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/xformable.h>
+#include <pxr/usd/usdLux/lightAPI.h>
 #include <pxr/usd/usdShade/input.h>
 #include <pxr/usd/usdShade/material.h>
 #include <pxr/usd/usdShade/materialBindingAPI.h>
@@ -2903,6 +2904,44 @@ TEST(GlTFSecurityTests, DataUriBufferStillLoads)
 
     UsdStageRefPtr stage = openAssetStage(gltfPath.string());
     EXPECT_TRUE(stage) << "data: embedded buffer failed to load";
+}
+
+// KHR_lights_punctual: "color" is optional and defaults to white, and an authored color is kept.
+TEST(GlTFSanityTests, ImportLightColorDefaultsToWhite)
+{
+    ScopedTempDir tmp;
+    ASSERT_FALSE(tmp.path.empty());
+
+    const std::string gltf = R"({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": [ "KHR_lights_punctual" ],
+        "extensions": { "KHR_lights_punctual": { "lights": [
+            { "type": "point", "name": "NoColor" },
+            { "type": "point", "name": "Orange", "color": [ 1.0, 0.5, 0.25 ] } ] } },
+        "nodes": [
+            { "name": "NoColor", "extensions": { "KHR_lights_punctual": { "light": 0 } } },
+            { "name": "Orange", "extensions": { "KHR_lights_punctual": { "light": 1 } } } ],
+        "scenes": [ { "nodes": [ 0, 1 ] } ],
+        "scene": 0
+    })";
+    const std::filesystem::path gltfPath = tmp.path / "lights.gltf";
+    writeFile(gltfPath, gltf);
+
+    UsdStageRefPtr stage = openAssetStage(gltfPath.string());
+    ASSERT_TRUE(stage);
+
+    int lightCount = 0;
+    for (const UsdPrim& prim : stage->Traverse()) {
+        if (!prim.HasAPI<UsdLuxLightAPI>()) {
+            continue;
+        }
+        ++lightCount;
+        const bool authored = prim.GetPath().GetString().find("Orange") != std::string::npos;
+        GfVec3f color(-1.0f);
+        ASSERT_TRUE(UsdLuxLightAPI(prim).GetColorAttr().Get(&color));
+        EXPECT_EQ(color, authored ? GfVec3f(1.0f, 0.5f, 0.25f) : GfVec3f(1.0f)) << prim.GetPath();
+    }
+    EXPECT_EQ(lightCount, 2);
 }
 
 // Windows strips trailing spaces and dots from each path component when resolving, so a
