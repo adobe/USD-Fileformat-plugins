@@ -445,6 +445,61 @@ TEST(GlTFSanityTests, ExportCoatAdvanced)
          "coatDarkeningFactor=1.0)";
 }
 
+// A MaterialX surface that the plugins can't read must not hide the material's UsdPreviewSurface.
+TEST(GlTFSanityTests, ExportFallsBackToPreviewSurface)
+{
+    const char* layer = R"(#usda 1.0
+(
+    defaultPrim = "Root"
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    def Mesh "Triangle" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        rel material:binding = </Root/Material>
+    }
+    def Material "Material"
+    {
+        token outputs:mtlx:surface.connect = </Root/Material/StandardSurface.outputs:out>
+        token outputs:surface.connect = </Root/Material/Preview.outputs:surface>
+        def Shader "StandardSurface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            token outputs:out
+        }
+        def Shader "Preview"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.25, 0.5, 0.75)
+            float inputs:metallic = 0
+            float inputs:roughness = 0.375
+            token outputs:surface
+        }
+    }
+}
+)";
+    SdfLayerRefPtr source = SdfLayer::CreateAnonymous(".usda");
+    ASSERT_TRUE(source->ImportFromString(layer));
+    UsdStageRefPtr stage = UsdStage::Open(source);
+    ASSERT_TRUE(stage);
+
+    std::string outPath = assetDir + "ExportFallsBackToPreviewSurface_out.gltf";
+    ASSERT_TRUE(stage->Export(outPath));
+    nlohmann::json gltf = parseExportedGltf(outPath);
+    ASSERT_TRUE(gltf.contains("materials"));
+
+    const nlohmann::json& pbr = gltf["materials"][0]["pbrMetallicRoughness"];
+    ASSERT_TRUE(pbr.contains("baseColorFactor"));
+    EXPECT_NEAR(pbr["baseColorFactor"][0].get<double>(), 0.25, 1e-5);
+    EXPECT_NEAR(pbr["baseColorFactor"][1].get<double>(), 0.5, 1e-5);
+    EXPECT_NEAR(pbr["baseColorFactor"][2].get<double>(), 0.75, 1e-5);
+    EXPECT_NEAR(pbr["roughnessFactor"].get<double>(), 0.375, 1e-5);
+}
+
 // KHR_materials_diffuse_roughness export round-trip.
 TEST(GlTFSanityTests, ExportExtDiffuseRoughness)
 {

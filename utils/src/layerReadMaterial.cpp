@@ -779,6 +779,17 @@ readOpenPbrMaterial(ReadLayerContext& ctx, OpenPbrMaterial& material, const UsdS
 
 // -------------------------------------------------------------------------------------------------
 
+// Whether one of the readers above handles this surface shader
+static bool
+isSupportedSurface(const UsdShadeShader& surface)
+{
+    TfToken shaderId;
+    surface.GetShaderId(&shaderId);
+    return shaderId == MtlXTokens->ND_open_pbr_surface_surfaceshader ||
+           shaderId == AdobeTokens->adobeStandardMaterial ||
+           shaderId == AdobeTokens->UsdPreviewSurface;
+}
+
 bool
 readMaterial(ReadLayerContext& ctx, const UsdPrim& prim)
 {
@@ -792,8 +803,25 @@ readMaterial(ReadLayerContext& ctx, const UsdPrim& prim)
     // 1. OpenPBR/MaterialX (mtlx)
     // 2. ASM (adobe)
     // 3. UsdPreviewSurface (the universal fallback)
-    UsdShadeShader surface =
-      usdMaterial.ComputeSurfaceSource({ MtlXTokens->mtlx, AdobeTokens->adobe });
+    // A surface that none of the readers understand, such as MaterialX Standard Surface, must not
+    // hide a supported one further down the list.
+    UsdShadeShader surface;
+    for (const TfTokenVector& renderContexts :
+         { TfTokenVector{ MtlXTokens->mtlx, AdobeTokens->adobe },
+           TfTokenVector{ AdobeTokens->adobe },
+           TfTokenVector{ UsdShadeTokens->universalRenderContext } }) {
+        UsdShadeShader candidate = usdMaterial.ComputeSurfaceSource(renderContexts);
+        if (!candidate) {
+            continue;
+        }
+        if (isSupportedSurface(candidate)) {
+            surface = candidate;
+            break;
+        }
+        if (!surface) {
+            surface = candidate;
+        }
+    }
     if (!surface) {
         TF_WARN("No surface shader for material %s", prim.GetPath().GetText());
         return false;
