@@ -173,8 +173,9 @@ exportCamera(ExportGltfContext& ctx, int camera)
         gCamera.perspective.yfov = uCamera.GetFieldOfView(GfCamera::FOVVertical) * deg2rad;
     } else {
         gCamera.type = "orthographic";
-        gCamera.orthographic.xmag = usdCamera.horizontalAperture * GfCamera::APERTURE_UNIT;
-        gCamera.orthographic.ymag = usdCamera.verticalAperture * GfCamera::APERTURE_UNIT;
+        // xmag and ymag are half the width and height of the view, the apertures are all of it
+        gCamera.orthographic.xmag = 0.5 * usdCamera.horizontalAperture * GfCamera::APERTURE_UNIT;
+        gCamera.orthographic.ymag = 0.5 * usdCamera.verticalAperture * GfCamera::APERTURE_UNIT;
         gCamera.orthographic.znear = znear;
         gCamera.orthographic.zfar = zfar;
     }

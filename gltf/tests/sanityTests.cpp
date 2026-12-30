@@ -19,6 +19,8 @@ governing permissions and limitations under the License.
 #include <fileformatutils/pathUtils.h>
 #include <fileformatutils/test.h>
 #include <gtest/gtest.h>
+#include <pxr/base/gf/camera.h>
+#include <pxr/base/gf/frustum.h>
 #include <pxr/base/gf/range3f.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
@@ -30,6 +32,7 @@ governing permissions and limitations under the License.
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usdGeom/camera.h>
 #include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
 #include <pxr/usd/usdGeom/xformable.h>
@@ -2886,6 +2889,47 @@ TEST(GlTFSecurityTests, DataUriImageStillLoads)
     UsdStageRefPtr stage = openAssetStage(gltfPath.string());
     ASSERT_TRUE(stage);
     EXPECT_GT(totalServedTextureBytes(stage), 0u) << "data: embedded image failed to load";
+}
+
+// glTF's orthographic xmag and ymag are half the width and height of the view. Check import and
+// export separately, because a round trip alone would hide a matching error on both sides.
+TEST(GlTFSanityTests, OrthographicCameraMagnification)
+{
+    ScopedTempDir tmp;
+    ASSERT_FALSE(tmp.path.empty());
+
+    const std::string gltf = R"({
+        "asset": { "version": "2.0" },
+        "cameras": [ { "type": "orthographic",
+                       "orthographic": { "xmag": 3, "ymag": 2, "znear": 0.1, "zfar": 100 } } ],
+        "nodes": [ { "name": "Camera", "camera": 0 } ],
+        "scenes": [ { "nodes": [ 0 ] } ],
+        "scene": 0
+    })";
+    const std::filesystem::path gltfPath = tmp.path / "ortho.gltf";
+    writeFile(gltfPath, gltf);
+
+    UsdStageRefPtr stage = openAssetStage(gltfPath.string());
+    ASSERT_TRUE(stage);
+    UsdGeomCamera camera;
+    for (const UsdPrim& prim : stage->Traverse()) {
+        if (prim.IsA<UsdGeomCamera>()) {
+            camera = UsdGeomCamera(prim);
+        }
+    }
+    ASSERT_TRUE(camera);
+    const GfVec2d size =
+      camera.GetCamera(UsdTimeCode::Default()).GetFrustum().GetWindow().GetSize();
+    EXPECT_NEAR(size[0], 6.0, 1e-5);
+    EXPECT_NEAR(size[1], 4.0, 1e-5);
+
+    const std::string outPath = (tmp.path / "ortho_out.gltf").string();
+    ASSERT_TRUE(stage->Export(outPath));
+    nlohmann::json exported = parseExportedGltf(outPath);
+    ASSERT_TRUE(exported.contains("cameras"));
+    const nlohmann::json& orthographic = exported["cameras"][0]["orthographic"];
+    EXPECT_NEAR(orthographic["xmag"].get<double>(), 3.0, 1e-5);
+    EXPECT_NEAR(orthographic["ymag"].get<double>(), 2.0, 1e-5);
 }
 
 // Regression: a data:-embedded buffer must still load.
