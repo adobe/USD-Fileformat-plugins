@@ -398,6 +398,45 @@ parseExportedGltf(const std::string& path)
     }
 }
 
+// USD animation is keyed in time codes and glTF animation in seconds. Every animated transform
+// channel must be converted with the stage's timeCodesPerSecond.
+TEST(GlTFSanityTests, ExportNodeAnimationTimesInSeconds)
+{
+    const char* layer = R"(#usda 1.0
+(
+    defaultPrim = "Root"
+    startTimeCode = 0
+    endTimeCode = 48
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    quatf xformOp:orient.timeSamples = { 0: (1, 0, 0, 0), 48: (0, 0, 1, 0) }
+    float3 xformOp:scale.timeSamples = { 0: (1, 1, 1), 48: (2, 2, 2) }
+    double3 xformOp:translate.timeSamples = { 0: (0, 0, 0), 48: (4, 0, 0) }
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+}
+)";
+    SdfLayerRefPtr source = SdfLayer::CreateAnonymous(".usda");
+    ASSERT_TRUE(source->ImportFromString(layer));
+    UsdStageRefPtr stage = UsdStage::Open(source);
+    ASSERT_TRUE(stage);
+
+    std::string outPath = assetDir + "ExportNodeAnimationTimesInSeconds_out.gltf";
+    ASSERT_TRUE(stage->Export(outPath));
+    nlohmann::json gltf = parseExportedGltf(outPath);
+    ASSERT_TRUE(gltf.contains("animations"));
+
+    const nlohmann::json& samplers = gltf["animations"][0]["samplers"];
+    EXPECT_EQ(samplers.size(), 3u) << "expected translation, rotation and scale";
+    for (const nlohmann::json& sampler : samplers) {
+        const nlohmann::json& input = gltf["accessors"][sampler["input"].get<int>()];
+        EXPECT_NEAR(input["max"][0].get<double>(), 2.0, 1e-6)
+          << "48 time codes at 24 per second should be 2 seconds";
+    }
+}
+
 // KHR_materials_coat export — simple coat round-trip.
 // ExtCoatSimple.gltf uses coatIor=1.5 and coatDarkeningFactor=0.0, which are both equal to
 // the KHR_materials_clearcoat defaults.  On round-trip the exporter should therefore emit only

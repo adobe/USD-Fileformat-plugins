@@ -548,6 +548,16 @@ exportNode(ExportGltfContext& ctx, int usdNodeIndex, int offset)
     }
 
     if (hasAnimation) {
+        // USD stores time codes and glTF stores seconds, so convert, as exportSkeletons does.
+        float secondsPerTimeCode =
+          ctx.usd->timeCodesPerSecond != 0.0 ? 1.0f / ctx.usd->timeCodesPerSecond : 1.0f;
+        auto toSeconds = [secondsPerTimeCode](PXR_NS::VtArray<float> times) {
+            for (float& time : times) {
+                time *= secondsPerTimeCode;
+            }
+            return times;
+        };
+
         int animationTrackIndex = 0;
         for (const NodeAnimation& nodeAnimation : node.animations) {
             tinygltf::Animation& animationRef = ctx.gltf->animations[animationTrackIndex];
@@ -559,7 +569,7 @@ exportNode(ExportGltfContext& ctx, int usdNodeIndex, int offset)
                                                TINYGLTF_TYPE_SCALAR,
                                                TINYGLTF_COMPONENT_TYPE_FLOAT,
                                                nodeAnimation.translations.times.size(),
-                                               nodeAnimation.translations.times.data(),
+                                               toSeconds(nodeAnimation.translations.times).data(),
                                                true);
                 int translationAccessor = addAccessor(ctx.gltf,
                                                       "translations",
@@ -588,7 +598,7 @@ exportNode(ExportGltfContext& ctx, int usdNodeIndex, int offset)
                                                TINYGLTF_TYPE_SCALAR,
                                                TINYGLTF_COMPONENT_TYPE_FLOAT,
                                                nodeAnimation.rotations.times.size(),
-                                               nodeAnimation.rotations.times.data(),
+                                               toSeconds(nodeAnimation.rotations.times).data(),
                                                true);
                 int rotationAccessor = addAccessor(ctx.gltf,
                                                    "rotations",
@@ -617,7 +627,7 @@ exportNode(ExportGltfContext& ctx, int usdNodeIndex, int offset)
                                                TINYGLTF_TYPE_SCALAR,
                                                TINYGLTF_COMPONENT_TYPE_FLOAT,
                                                nodeAnimation.scales.times.size(),
-                                               nodeAnimation.scales.times.data(),
+                                               toSeconds(nodeAnimation.scales.times).data(),
                                                true);
                 int scaleAccessor = addAccessor(ctx.gltf,
                                                 "scales",
