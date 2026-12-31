@@ -876,6 +876,61 @@ computeSmoothNormals(Mesh& mesh)
     }
 }
 
+// Reverses the order of the elements that belong to each face, except for the first one. Arrays
+// that don't have one element per face vertex are left alone.
+template<typename T>
+static void
+reverseFaceVertexElements(const VtIntArray& faceVertexCounts, VtArray<T>& elements)
+{
+    size_t faceVertexCount = 0;
+    for (int count : faceVertexCounts) {
+        faceVertexCount += count;
+    }
+    if (elements.size() != faceVertexCount) {
+        return;
+    }
+    auto faceBegin = elements.begin();
+    for (int count : faceVertexCounts) {
+        if (count > 2) {
+            std::reverse(faceBegin + 1, faceBegin + count);
+        }
+        faceBegin += count;
+    }
+}
+
+template<typename T>
+static void
+reverseFaceVaryingPrimvar(const VtIntArray& faceVertexCounts, Primvar<T>& primvar)
+{
+    if (primvar.interpolation != UsdGeomTokens->faceVarying) {
+        return;
+    }
+    if (primvar.indices.empty()) {
+        reverseFaceVertexElements(faceVertexCounts, primvar.values);
+    } else {
+        reverseFaceVertexElements(faceVertexCounts, primvar.indices);
+    }
+}
+
+void
+reverseFaceWinding(Mesh& mesh)
+{
+    reverseFaceVertexElements(mesh.faces, mesh.indices);
+    reverseFaceVaryingPrimvar(mesh.faces, mesh.normals);
+    reverseFaceVaryingPrimvar(mesh.faces, mesh.tangents);
+    reverseFaceVaryingPrimvar(mesh.faces, mesh.bitangents);
+    reverseFaceVaryingPrimvar(mesh.faces, mesh.uvs);
+    for (Primvar<GfVec2f>& pv : mesh.extraUVSets) {
+        reverseFaceVaryingPrimvar(mesh.faces, pv);
+    }
+    for (Primvar<GfVec3f>& pv : mesh.colors) {
+        reverseFaceVaryingPrimvar(mesh.faces, pv);
+    }
+    for (Primvar<float>& pv : mesh.opacities) {
+        reverseFaceVaryingPrimvar(mesh.faces, pv);
+    }
+}
+
 bool
 triangulateMesh(Mesh& mesh)
 {

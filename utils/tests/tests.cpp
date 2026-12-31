@@ -4078,6 +4078,79 @@ TEST(MeshTopologyValidationTests, triangulateMeshRejectsInconsistentTopology)
     EXPECT_EQ(good.indices.size(), size_t(6));
 }
 
+// Every exporter expects right handed faces, so a left handed mesh must be read with its winding
+// reversed, and with its face varying primvars still on the same corners.
+TEST(MeshOrientationTests, readLayerConvertsLeftHandedFaces)
+{
+    // The same square with one extra triangle, facing +Z, written with each orientation. Each UV
+    // equals the XY position of its corner. st is not indexed and st1 is.
+    const char* rightHanded = R"USDA(#usda 1.0
+def Mesh "mesh"
+{
+    int[] faceVertexCounts = [4, 3]
+    int[] faceVertexIndices = [0, 1, 2, 3, 1, 4, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1), (1, 0), (2, 0), (1, 1)] (
+        interpolation = "faceVarying"
+    )
+    texCoord2f[] primvars:st1 = [(0, 0), (1, 0), (1, 1), (0, 1), (2, 0)] (
+        interpolation = "faceVarying"
+    )
+    int[] primvars:st1:indices = [0, 1, 2, 3, 1, 4, 2]
+}
+)USDA";
+    const char* leftHanded = R"USDA(#usda 1.0
+def Mesh "mesh"
+{
+    uniform token orientation = "leftHanded"
+    int[] faceVertexCounts = [4, 3]
+    int[] faceVertexIndices = [0, 3, 2, 1, 1, 2, 4]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)]
+    texCoord2f[] primvars:st = [(0, 0), (0, 1), (1, 1), (1, 0), (1, 0), (1, 1), (2, 0)] (
+        interpolation = "faceVarying"
+    )
+    texCoord2f[] primvars:st1 = [(0, 0), (1, 0), (1, 1), (0, 1), (2, 0)] (
+        interpolation = "faceVarying"
+    )
+    int[] primvars:st1:indices = [0, 3, 2, 1, 1, 2, 4]
+}
+)USDA";
+    for (const char* usda : { rightHanded, leftHanded }) {
+        for (bool triangulate : { false, true }) {
+            UsdData data;
+            readUsdaMeshes(usda, triangulate, data);
+            ASSERT_EQ(data.meshes.size(), size_t(1));
+            const Mesh& mesh = data.meshes[0];
+            ASSERT_EQ(mesh.faces.size(), triangulate ? size_t(3) : size_t(2));
+
+            size_t offset = 0;
+            for (int count : mesh.faces) {
+                const GfVec3f& p0 = mesh.points[mesh.indices[offset]];
+                const GfVec3f& p1 = mesh.points[mesh.indices[offset + 1]];
+                const GfVec3f& p2 = mesh.points[mesh.indices[offset + 2]];
+                EXPECT_GT(GfCross(p1 - p0, p2 - p0)[2], 0.0f);
+                offset += count;
+            }
+            ASSERT_EQ(offset, mesh.indices.size());
+
+            ASSERT_EQ(mesh.extraUVSets.size(), size_t(1));
+            for (const Primvar<GfVec2f>& uvs : { mesh.uvs, mesh.extraUVSets[0] }) {
+                for (size_t i = 0; i < mesh.indices.size(); ++i) {
+                    size_t uvIndex =
+                      uvs.interpolation == UsdGeomTokens->faceVarying ? i : mesh.indices[i];
+                    if (!uvs.indices.empty()) {
+                        ASSERT_LT(uvIndex, uvs.indices.size());
+                        uvIndex = uvs.indices[uvIndex];
+                    }
+                    ASSERT_LT(uvIndex, uvs.values.size());
+                    const GfVec3f& point = mesh.points[mesh.indices[i]];
+                    EXPECT_EQ(uvs.values[uvIndex], GfVec2f(point[0], point[1]));
+                }
+            }
+        }
+    }
+}
+
 // The 3-arg expandIndexedValues (joint expansion) must clamp an out-of-range mesh index instead
 // of dereferencing the joint arrays past their end.
 TEST(MeshTopologyValidationTests, forceVertexInterpolationClampsOutOfRangeJointIndex)

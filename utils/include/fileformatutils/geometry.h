@@ -103,6 +103,12 @@ USDFFUTILS_API void
 computeSmoothNormals(Mesh& mesh);
 
 /// \ingroup utils_geometry
+/// \brief Reverse the winding order of every face, together with all face varying primvars. The
+/// first vertex of each face stays first. Authored normals are not changed.
+USDFFUTILS_API void
+reverseFaceWinding(Mesh& mesh);
+
+/// \ingroup utils_geometry
 /// \brief Triangulate an existing mesh with all its primvars and subsets.
 // Note, the triangulation is done with a simple fan triangulation and hence
 // this only works for correctly for convex faces.
