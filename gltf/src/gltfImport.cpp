@@ -139,8 +139,9 @@ importCameras(ImportGltfContext& ctx)
               GfRange1f(gCamera.orthographic.znear, gCamera.orthographic.zfar));
             float aspectRatio = gCamera.orthographic.xmag / gCamera.orthographic.ymag;
 
+            // xmag is half the width of the view, USD expects all of it
             uCamera.SetOrthographicFromAspectRatioAndSize(
-              aspectRatio, gCamera.orthographic.xmag, GfCamera::FOVHorizontal);
+              aspectRatio, 2.0 * gCamera.orthographic.xmag, GfCamera::FOVHorizontal);
             uCamera.SetFocusDistance(gCamera.orthographic.xmag);
             usdCamera.projection = GfCamera::Orthographic;
             usdCamera.fov = 36.0f;
