@@ -7,6 +7,7 @@ usd_plugin_compile_config(gltfSanityTests)
 target_link_libraries(gltfSanityTests
 PRIVATE
     usd
+    usdLux
     usdShade
     GTest::gtest
     GTest::gtest_main

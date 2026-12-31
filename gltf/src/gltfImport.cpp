@@ -3947,6 +3947,9 @@ importLights(ImportGltfContext& ctx)
             light.color[0] = gltfLight.color[0];
             light.color[1] = gltfLight.color[1];
             light.color[2] = gltfLight.color[2];
+        } else {
+            // KHR_lights_punctual: "color" is optional and defaults to white
+            light.color = GfVec3f(1.0f);
         }
 
         // USD uses lights that emit based on their surface area, so will multiply the intensity
