@@ -687,6 +687,14 @@ readMeshOrPointsData(ReadLayerContext& ctx, Mesh& mesh, int meshIndex, const Usd
             }
         }
 
+        // Mesh has no orientation and every exporter expects right handed faces, so convert left
+        // handed ones. This happens before normals are generated from the winding order.
+        TfToken orientation;
+        UsdGeomMesh(prim).GetOrientationAttr().Get(&orientation);
+        if (orientation == UsdGeomTokens->leftHanded) {
+            reverseFaceWinding(mesh);
+        }
+
         if (ctx.options->triangulate) {
             if (!triangulateMesh(mesh)) {
                 return false;
