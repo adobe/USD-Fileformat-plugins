@@ -3805,6 +3805,26 @@ TEST(ImageTests, ResampleEnlargeHonorsWrapModes)
     }
 }
 
+// Smooth normals must include every face, the last one too.
+TEST(MeshNormalsTests, computeSmoothNormalsIncludesLastFace)
+{
+    // Two separate squares that face +Z, and a degenerate face that must be skipped between them
+    Mesh mesh;
+    mesh.name = "squares";
+    mesh.faces = VtIntArray{ 4, 2, 4 };
+    mesh.indices = VtIntArray{ 0, 1, 2, 3, 0, 1, 4, 5, 6, 7 };
+    mesh.points =
+      VtVec3fArray{ GfVec3f(0, 0, 0), GfVec3f(1, 0, 0), GfVec3f(1, 1, 0), GfVec3f(0, 1, 0),
+                    GfVec3f(2, 0, 0), GfVec3f(3, 0, 0), GfVec3f(3, 1, 0), GfVec3f(2, 1, 0) };
+
+    computeSmoothNormals(mesh);
+
+    ASSERT_EQ(mesh.normals.values.size(), mesh.points.size());
+    for (const GfVec3f& normal : mesh.normals.values) {
+        EXPECT_EQ(normal, GfVec3f(0, 0, 1));
+    }
+}
+
 // Shrinking by 4 averages 8 source pixels per output pixel with triangle weights, reaching 2 pixels
 // beyond the edge, where the three wrap modes read different pixels. The weights of source pixels
 // -2 to 5 for the first output pixel are 1, 3, 5, 7, 7, 5, 3, 1 (/32).

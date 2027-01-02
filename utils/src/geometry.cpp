@@ -788,10 +788,12 @@ computeSmoothNormals(Mesh& mesh)
     for (size_t faceIdx = 0; faceIdx < numFaces; ++faceIdx) {
         int numFaceVertices = mesh.faces[faceIdx];
         if (numFaceVertices < 3) {
+            // Skip the indices of this face, so that the next face starts at the right one
+            faceVertexIndex += numFaceVertices;
             ++numBadFaces;
             continue;
         }
-        if ((size_t)(faceVertexIndex + numFaceVertices) >= totalNumFaceVertices) {
+        if ((size_t)(faceVertexIndex + numFaceVertices) > totalNumFaceVertices) {
             TF_WARN("Invalid mesh topology: offset %d into indices for face %zu is larger than "
                     "total indices %zu",
                     faceVertexIndex + numFaceVertices,
